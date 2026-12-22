@@ -155,9 +155,11 @@ const struct io_uring_cqe *ring_get_cqe(ring_t *r, unsigned nth);
  */
 void ring_pop_cqe(ring_t *r);
 
+typedef struct uring_io_st uring_io_t;
+
 typedef struct {
     ring_t ring;
-    // process that created the ring
+    // process that created the ring, or 0 if the instance has been finalized
     pid_t pid;
     // number of operations not yet returned to the user
     int npending;
@@ -166,10 +168,17 @@ typedef struct {
     unsigned nhidden;
     // non-zero if the kernel has lost some completions
     int lost;
+    // operations left in the ring of the parent process, and the number of
+    // them that have not been discarded
+    uring_io_t *orphans;
+    unsigned norphan;
 } uring_t;
 
-typedef struct {
+struct uring_io_st {
     uring_t *ur;
+    // non-zero if this is in the list of the orphans
+    int orphan;
+    uring_io_t *next;
     // reference in the table of the ur until the operation is completed and
     // handled, otherwise LUA_NOREF
     int ref;
@@ -182,7 +191,7 @@ typedef struct {
     int discarded;
     // name of the last operation, used for error objects
     const char *op;
-} uring_io_t;
+};
 
 // Each userdata has its own table to hold references. Unlike the registry, it
 // lets the garbage collector release an instance even if it and its operations
@@ -227,5 +236,12 @@ unsigned uring_count_results(lua_State *L, uring_t *ur);
  * The uring must be at the index 1.
  */
 void uring_discard_all(lua_State *L, uring_t *ur);
+
+/**
+ * @brief Give up all operations without accessing the ring.
+ *
+ * ur:consume() returns them as canceled. The uring must be at the index 1.
+ */
+void uring_orphan_all(lua_State *L, uring_t *ur);
 
 #endif
