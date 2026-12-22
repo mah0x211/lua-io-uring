@@ -38,6 +38,8 @@ LUALIB_API int luaopen_io_uring(lua_State *L)
     lua_newtable(L);
     lua_pushcfunction(L, new_lua);
     lua_setfield(L, -2, "new");
+    lua_pushcfunction(L, new_lua);
+    lua_setfield(L, -2, "new_buf");
     lua_pushcfunction(L, usable_lua);
     lua_setfield(L, -2, "usable");
     return 1;

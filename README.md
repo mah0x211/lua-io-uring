@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. `uring.new_buf()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -110,19 +110,22 @@ create a new io_uring instance.
 
 
 ## buf, err = uring.new_buf( size )
-## buf, err = uring.new_buf( str )
+## buf, err = uring.new_buf( str [, ...] )
 
 create a new `uring.buffer` instance.
+
+**NOTE:** it throws an error if this module was built on a platform that does not support io_uring.
 
 **Parameters**
 
 - `size:integer`: capacity in bytes. it must be greater than `0`, and the capacity never changes.
-- `str:string`: create a read-only buffer that already contains the `str`. the string is referenced, not copied.
+- `str:string`, `...:string`: create a buffer that already contains the strings in order. the strings are referenced, not copied. the data can be taken from the buffer, but nothing can be added to it.
+    - the reference to each string is released when all of its data has been taken, or by the `buf:clear()`.
 
 **Returns**
 
 - `buf:uring.buffer?`: `uring.buffer` instance, or `nil` if error occurred.
-- `err:any`: error object.
+- `err:any`: error object. `EINVAL` if the `size` is less than `1`.
 
 
 ## Metamethods of io_uring instance
@@ -227,7 +230,7 @@ the instance, its buffer and other arguments are kept referenced until the opera
     - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
     - `ENOBUFS`: there is no space in the buffer to read into.
     - `ENODATA`: there is no data in the buffer to write.
-    - `EPERM`: the buffer to read into is read-only.
+    - `EPERM`: the buffer to read into was created from strings.
 
 
 ## ok, err = uio:prep_read( fd, buf [, count [, offset]] )
@@ -392,7 +395,7 @@ a buffer has two sides, and each side can be used by one operation at a time. th
 | producer | `prep_read`, `prep_recv`, `buf:write` |
 | consumer | `prep_write`, `prep_send`, `buf:read` |
 
-the content of the buffer changes when the `ur:consume()` returns the operation. one operation transfers only one contiguous region, so it may transfer less than `#buf` or `buf:space()` when the data wraps around. an empty buffer that is not in use is rewound to the beginning, and its whole capacity becomes contiguous.
+the content of the buffer changes when the `ur:consume()` returns the operation. one operation transfers only one contiguous region, so it may transfer less than `#buf` or `buf:space()` when the data wraps around, or when the buffer was created from two or more strings. an empty buffer that is not in use is rewound to the beginning, and its whole capacity becomes contiguous.
 
 
 ## Metamethods of buffer instance
@@ -412,7 +415,7 @@ take data from the buffer as a string.
 
 **Parameters**
 
-- `n:integer`: maximum number of bytes to take. (default: all data)
+- `n:integer`: maximum number of bytes to take. if `0`, an empty string is returned unless the buffer is empty. (default: all data)
 
 **Returns**
 
@@ -431,12 +434,12 @@ append the string to the buffer. only the part that fits in the space is stored.
 **Returns**
 
 - `n:integer?`: number of bytes stored, or `nil` if error occurred. it is `0` if there is no space.
-- `err:any`: error object. `EINPROGRESS` if the producer side is in use, or `EPERM` if the buffer is read-only.
+- `err:any`: error object. `EINPROGRESS` if the producer side is in use, or `EPERM` if the buffer was created from strings.
 
 
 ## n = buf:space()
 
-get the number of bytes that can be stored in the buffer. it is always `0` for a read-only buffer.
+get the number of bytes that can be stored in the buffer. it is always `0` for a buffer created from strings.
 
 **Returns**
 
