@@ -24,16 +24,19 @@
 #define lua_io_uring_h
 
 #include "config.h"
+#include "zring.h"
 // system
 #include <linux/io_uring.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 // lualib
 #include <lauxlib.h>
 
-#define URING_MT    "io.uring"
-#define URING_IO_MT "io.uring.io"
+#define URING_MT     "io.uring"
+#define URING_IO_MT  "io.uring.io"
+#define URING_BUF_MT "io.uring.buffer"
 
 typedef struct {
     int fd;
@@ -193,6 +196,26 @@ struct uring_io_st {
     const char *op;
 };
 
+typedef struct {
+    // non-zero if this refers to strings. nothing can be added to it.
+    int readonly;
+    union {
+        // if the readonly is 0
+        struct {
+            zring_t rb;
+            char mem[];
+        } ring;
+        // otherwise, the remaining data starts at the iov[cur]. it can be
+        // passed to a system call as it is.
+        struct {
+            int cur;
+            int niov;
+            size_t len;
+            struct iovec iov[];
+        } strs;
+    } u;
+} uring_buf_t;
+
 // Each userdata has its own table to hold references. Unlike the registry, it
 // lets the garbage collector release an instance even if it and its operations
 // refer to each other.
@@ -243,5 +266,15 @@ void uring_discard_all(lua_State *L, uring_t *ur);
  * ur:consume() returns them as canceled. The uring must be at the index 1.
  */
 void uring_orphan_all(lua_State *L, uring_t *ur);
+
+/**
+ * @brief Create the metatable of the uring.buffer.
+ */
+void uring_buf_init(lua_State *L);
+
+/**
+ * @brief uring.new_buf( size ) or uring.new_buf( str [, ...] )
+ */
+int uring_buf_new_lua(lua_State *L);
 
 #endif

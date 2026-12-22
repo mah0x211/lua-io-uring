@@ -20,6 +20,14 @@ if not uring.usable() then
         end
     end
 
+    function testcase.new_buf()
+        -- test that throws an error on a platform without io_uring
+        local ok, buf = pcall(uring.new_buf, 1)
+        if not ok then
+            assert.match(buf, 'io_uring is not supported on this platform')
+        end
+    end
+
     return
 end
 
