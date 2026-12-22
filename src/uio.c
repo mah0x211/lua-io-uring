@@ -95,6 +95,20 @@ static int prep_accept_lua(lua_State *L)
         "accept");
 }
 
+static int cancel_lua(lua_State *L)
+{
+    uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
+
+    if (uio->ref == LUA_NOREF) {
+        lua_pushboolean(L, 0);
+        return 1;
+    } else if (ring_cancel(&uio->ur->ring, (uintptr_t)uio) == -1) {
+        return push_error(L, errno, "cancel");
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int is_pending_lua(lua_State *L)
 {
     uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
@@ -183,6 +197,7 @@ int uring_io_new_lua(lua_State *L)
 void uring_io_init(lua_State *L)
 {
     struct luaL_Reg method[] = {
+        {"cancel",      cancel_lua     },
         {"is_pending",  is_pending_lua },
         {"prep_accept", prep_accept_lua},
         {"udata",       udata_lua      },
