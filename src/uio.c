@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <sys/socket.h>
+#include <unistd.h>
 // depmods
 #include <lua_errno.h>
 
@@ -62,23 +63,38 @@ static int submit_op(lua_State *L, uring_io_t *uio,
     lua_rawgeti(L, -1, ENV_URING);
     uring_getenv(L, -1);
     lua_pushvalue(L, 1);
-    uio->ref = luaL_ref(L, -2);
-    uio->op  = op;
+    uio->ref    = luaL_ref(L, -2);
+    uio->op     = op;
+    uio->has_fd = desc->opcode == IORING_OP_ACCEPT;
 
-    ring_push_sqe(&uio->ur->ring);
+    uio->pos = ring_push_sqe(&uio->ur->ring);
     uio->ur->npending++;
     lua_pushboolean(L, 1);
     return 1;
+}
+
+/**
+ * @brief Check that the uring.io can run an operation.
+ *
+ * @return 0 if it can, otherwise an error number.
+ */
+static int check_usable(uring_io_t *uio)
+{
+    if (uio->discarded) {
+        return EINVAL;
+    }
+    return (uio->ref == LUA_NOREF) ? 0 : EINPROGRESS;
 }
 
 static int prep_accept_lua(lua_State *L)
 {
     uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
     int fd          = (int)luaL_checkinteger(L, 2);
+    int err         = check_usable(uio);
     int flg         = 0;
 
-    if (uio->ref != LUA_NOREF) {
-        return push_error(L, EINPROGRESS, "accept");
+    if (err) {
+        return push_error(L, err, "accept");
     }
     flg = fcntl(fd, F_GETFL);
     if (flg == -1) {
@@ -95,16 +111,56 @@ static int prep_accept_lua(lua_State *L)
         "accept");
 }
 
+static int is_pending(uring_io_t *uio)
+{
+    return uio->ref != LUA_NOREF && !uio->discarded;
+}
+
+/**
+ * @brief Abandon the pending operation.
+ *
+ * @return 0 on success. If it cannot be canceled, -1 with errno set.
+ */
+static int discard_op(uring_io_t *uio)
+{
+    uring_t *ur = uio->ur;
+
+    if (ring_nullify(&ur->ring, uio->pos, (uintptr_t)uio)) {
+        uio->has_fd = 0;
+    } else if (ring_cancel(&ur->ring, (uintptr_t)uio) == -1) {
+        return -1;
+    } else {
+        // for the completion of the request itself
+        ur->nhidden++;
+    }
+    uio->discarded = 1;
+    ur->npending--;
+    ur->nhidden++;
+    return 0;
+}
+
+static int discard_lua(lua_State *L)
+{
+    uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
+
+    if (is_pending(uio) && discard_op(uio) == -1) {
+        return push_error(L, errno, "discard");
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int cancel_lua(lua_State *L)
 {
     uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
 
-    if (uio->ref == LUA_NOREF) {
+    if (!is_pending(uio)) {
         lua_pushboolean(L, 0);
         return 1;
     } else if (ring_cancel(&uio->ur->ring, (uintptr_t)uio) == -1) {
         return push_error(L, errno, "cancel");
     }
+    uio->ur->nhidden++;
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -112,7 +168,7 @@ static int cancel_lua(lua_State *L)
 static int is_pending_lua(lua_State *L)
 {
     uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
-    lua_pushboolean(L, uio->ref != LUA_NOREF);
+    lua_pushboolean(L, is_pending(uio));
     return 1;
 }
 
@@ -137,21 +193,136 @@ static int tostring_lua(lua_State *L)
     return 1;
 }
 
+static uring_io_t *get_uio(const struct io_uring_cqe *cqe)
+{
+    return (uring_io_t *)(uintptr_t)cqe->user_data;
+}
+
+static int is_hidden(const struct io_uring_cqe *cqe)
+{
+    // the user_data of the cancel requests is 0
+    return !cqe->user_data || get_uio(cqe)->discarded;
+}
+
+/**
+ * @brief Handle the oldest completion without returning it to the user.
+ */
+static void drop_result(lua_State *L, uring_t *ur)
+{
+    const struct io_uring_cqe *cqe = ring_get_cqe(&ur->ring, 0);
+    uring_io_t *uio                = get_uio(cqe);
+
+    if (is_hidden(cqe)) {
+        ur->nhidden--;
+    } else {
+        ur->npending--;
+    }
+
+    if (uio) {
+        if (uio->has_fd && cqe->res >= 0) {
+            close(cqe->res);
+        }
+        uring_getenv(L, 1);
+        luaL_unref(L, -1, uio->ref);
+        lua_pop(L, 1);
+        uio->ref = LUA_NOREF;
+    }
+    ring_pop_cqe(&ur->ring);
+}
+
+/**
+ * @brief Handle the hidden completions at the head of the queue.
+ *
+ * @return Number of the remaining completions.
+ */
+static unsigned skip_hidden(lua_State *L, uring_t *ur)
+{
+    unsigned n = ring_count(&ur->ring);
+
+    while (n && ur->nhidden && is_hidden(ring_get_cqe(&ur->ring, 0))) {
+        drop_result(L, ur);
+        n--;
+    }
+    return n;
+}
+
+unsigned uring_count_results(lua_State *L, uring_t *ur)
+{
+    unsigned n = skip_hidden(L, ur);
+
+    if (ur->nhidden) {
+        for (unsigned i = n; i > 0; i--) {
+            if (is_hidden(ring_get_cqe(&ur->ring, i - 1))) {
+                n--;
+            }
+        }
+    }
+    return n;
+}
+
+/**
+ * @return 0 on success. If an operation cannot be discarded, -1 with errno set.
+ */
+static int discard_pending(lua_State *L, uring_t *ur)
+{
+    int rc = 0;
+
+    uring_getenv(L, 1);
+    lua_pushnil(L);
+    while (ur->npending && lua_next(L, -2)) {
+        // the table also contains integers managed by the luaL_ref
+        uring_io_t *uio = lua_touserdata(L, -1);
+        if (uio && is_pending(uio) && discard_op(uio) == -1) {
+            rc = -1;
+            break;
+        }
+        lua_pop(L, 1);
+    }
+    lua_settop(L, 1);
+    return rc;
+}
+
+void uring_discard_all(lua_State *L, uring_t *ur)
+{
+    lua_settop(L, 1);
+    for (;;) {
+        int rc = 0;
+
+        while (ring_count(&ur->ring)) {
+            drop_result(L, ur);
+        }
+        // if the submission queue is full, it takes several rounds
+        rc = discard_pending(L, ur);
+        if (!ur->npending && !ur->nhidden) {
+            return;
+        }
+
+        // do not wait if it may never end
+        rc = ring_wait(&ur->ring, (rc == -1 || ur->lost) ? 0 : -1);
+        if (ring_count(&ur->ring)) {
+            continue;
+        } else if (ur->lost || (rc == -1 && errno != EINTR)) {
+            return;
+        }
+    }
+}
+
 int uring_io_consume_lua(lua_State *L)
 {
     uring_t *ur                    = luaL_checkudata(L, 1, URING_MT);
-    const struct io_uring_cqe *cqe = ring_peek_cqe(&ur->ring);
+    const struct io_uring_cqe *cqe = NULL;
     uring_io_t *uio                = NULL;
     int nres                       = 3;
 
-    if (!cqe) {
+    lua_settop(L, 1);
+    if (ur->ring.fd == -1 || !skip_hidden(L, ur)) {
         lua_pushnil(L);
         return 1;
     }
 
-    lua_settop(L, 1);
+    cqe = ring_get_cqe(&ur->ring, 0);
+    uio = get_uio(cqe);
     uring_getenv(L, 1);
-    uio = (uring_io_t *)(uintptr_t)cqe->user_data;
     lua_rawgeti(L, 2, uio->ref);
     uring_getenv(L, 3);
     lua_rawgeti(L, 4, ENV_UDATA);
@@ -198,6 +369,7 @@ void uring_io_init(lua_State *L)
 {
     struct luaL_Reg method[] = {
         {"cancel",      cancel_lua     },
+        {"discard",     discard_lua    },
         {"is_pending",  is_pending_lua },
         {"prep_accept", prep_accept_lua},
         {"udata",       udata_lua      },

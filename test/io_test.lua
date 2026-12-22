@@ -313,6 +313,186 @@ function testcase.cancel_more_operations_than_queue_sizes()
     end
 end
 
+function testcase.discard()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+
+    -- test that do nothing if there is no pending operation
+    local uio = ur:new_io()
+    assert.is_true(uio:discard())
+    assert(uio:prep_accept(lfd))
+
+    -- test that the operation is not returned, whether or not it has been
+    -- submitted
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        uio = ur:new_io()
+        assert(uio:prep_accept(lfd))
+        if submitted then
+            assert.equal(ur:wait(0), 0)
+        end
+        assert.is_true(uio:discard())
+        assert.is_true(uio:discard())
+        assert.is_false(uio:is_pending())
+        assert.is_false(uio:cancel())
+        assert.equal(#ur, 1)
+        assert.equal(ur:wait(0), 0)
+        assert.is_nil(ur:consume())
+
+        -- test that the uring.io cannot be used again
+        local ok, err = uio:prep_accept(lfd)
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EINVAL)
+    end
+
+    -- test that the other operation is still running
+    local c = connect(port)
+    assert.equal(ur:wait(1), 1)
+    local op, _, fd = ur:consume()
+    add_fd(assert(fd))
+    assert.is_false(op:is_pending())
+    assert.is_false(testsock.is_closed(c, 0))
+    assert.equal(#ur, 0)
+end
+
+function testcase.discard_completed_operation()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local uios = {}
+    local conns = {}
+
+    for i = 1, 3 do
+        uios[i] = ur:new_io(i)
+        assert(uios[i]:prep_accept(lfd))
+        conns[i] = connect(port)
+        assert.equal(ur:wait(1), i)
+    end
+
+    -- test that the discarded operation is not counted even if it is not at the
+    -- head of the queue
+    assert.is_true(uios[2]:discard())
+    assert.equal(#ur, 2)
+    assert.equal(ur:wait(0), 2)
+
+    -- test that only the accepted connection of the discarded one is closed
+    for _, i in ipairs({
+        1,
+        3,
+    }) do
+        local op, udata, fd = ur:consume()
+        add_fd(assert(fd))
+        assert.rawequal(op, uios[i])
+        assert.equal(udata, i)
+    end
+    assert.is_nil(ur:consume())
+    assert.is_false(testsock.is_closed(conns[1], 0))
+    assert.is_true(testsock.is_closed(conns[2], 1000))
+    assert.is_false(testsock.is_closed(conns[3], 0))
+end
+
+function testcase.discard_and_close()
+    local ur = assert(uring.new())
+
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        local lfd, oldport = testsock.listen()
+        local uio = ur:new_io()
+        assert(uio:prep_accept(lfd))
+        if submitted then
+            assert.equal(ur:wait(0), 0)
+        end
+        assert.is_true(uio:discard())
+        testsock.close(lfd)
+
+        -- test that neither the discarded operation nor its cancellation affects
+        -- another socket that has the same descriptor number
+        local fd, port = listen()
+        assert.equal(fd, lfd)
+        local c = connect(port)
+        local newio = ur:new_io()
+        assert(newio:prep_accept(fd))
+        assert.equal(ur:wait(1), 1)
+        local op, _, afd = ur:consume()
+        add_fd(assert(afd))
+        assert.rawequal(op, newio)
+        assert.is_false(testsock.is_closed(c, 0))
+
+        -- test that the closed socket no longer accepts a connection
+        assert.throws(testsock.connect, oldport)
+    end
+end
+
+function testcase.wait_with_discarded_operation()
+    local ur = assert(uring.new())
+    local lfd = listen()
+
+    -- test that wait is not woken up by the discarded operation
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        local uio = ur:new_io()
+        assert(uio:prep_accept(lfd))
+        if submitted then
+            assert.equal(ur:wait(0), 0)
+        end
+        assert(uio:discard())
+        local t = nanotime()
+        assert.equal(ur:wait(0.05), 0)
+        t = nanotime() - t
+        assert.greater_or_equal(t, 0.05)
+        assert.less(t, 1)
+    end
+end
+
+function testcase.discard_more_operations_than_queue_sizes()
+    -- the submission queue has 4 entries, and the completion queue has 8
+    local ur = assert(uring.new(4))
+    local lfd, port = listen()
+    local nop = 100
+    local weak = setmetatable({}, {
+        __mode = 'k',
+    })
+
+    do
+        local uios = {}
+        for i = 1, nop do
+            uios[i] = ur:new_io(i)
+            assert(uios[i]:prep_accept(lfd))
+        end
+        assert.equal(ur:wait(0), 0)
+        for i = 1, nop - 1 do
+            local ok, err = uios[i]:discard()
+            while not ok do
+                -- older kernels refuse requests until completions are consumed
+                assert.equal(err.type, errno.EBUSY)
+                assert.is_nil(ur:consume())
+                ok, err = uios[i]:discard()
+            end
+            weak[uios[i]] = true
+        end
+    end
+    assert.equal(#ur, 1)
+
+    -- test that all of them are released
+    assert.equal(ur:wait(0.05), 0)
+    for _ = 1, 2 do
+        collectgarbage('collect')
+    end
+    assert.is_nil(next(weak))
+
+    -- test that the last operation is still running
+    connect(port)
+    assert.equal(ur:wait(1), 1)
+    local _, udata, fd = ur:consume()
+    add_fd(assert(fd))
+    assert.equal(udata, nop)
+end
+
 function testcase.wait_timeout()
     local ur = assert(uring.new())
     local lfd = listen()
@@ -448,6 +628,73 @@ function testcase.uring_is_collected_with_pending_operation()
         collectgarbage('collect')
     end
     assert.is_nil(next(weak))
+end
+
+function testcase.uring_closes_unconsumed_descriptors()
+    local lfd, port = listen()
+    local conns = {}
+
+    -- test that the accepted connections are closed when the uring is collected,
+    -- even if they do not fit in the completion queue
+    do
+        local ur = assert(uring.new(4))
+        for i = 1, 20 do
+            local uio = ur:new_io()
+            assert(uio:prep_accept(lfd))
+            conns[i] = connect(port)
+            assert.greater(assert(ur:wait(1)), 0)
+            if i % 3 == 0 then
+                assert(uio:discard())
+            end
+        end
+        -- operations in progress and not submitted
+        for _ = 1, 20 do
+            assert(ur:new_io():prep_accept(lfd))
+        end
+    end
+    for _ = 1, 3 do
+        collectgarbage('collect')
+    end
+    for i = 1, #conns do
+        assert.is_true(testsock.is_closed(conns[i], 1000))
+    end
+
+    -- test that the operations no longer accept a connection
+    local c = connect(port)
+    assert.is_false(testsock.is_closed(c, 50))
+end
+
+function testcase.uring_collected_in_child_process()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local uio = ur:new_io()
+
+    -- one operation is completed, and the other is running
+    assert(ur:new_io():prep_accept(lfd))
+    local c = connect(port)
+    assert.equal(ur:wait(1), 1)
+    assert(uio:prep_accept(lfd))
+    assert.equal(ur:wait(0), 1)
+
+    -- test that the operations of the parent are not affected
+    assert.is_true(testsock.fork(function()
+        ur = nil
+        uio = nil
+        for _ = 1, 3 do
+            collectgarbage('collect')
+        end
+    end))
+    assert.equal(#ur, 2)
+    assert.equal(ur:wait(0), 1)
+    local _, _, fd = ur:consume()
+    add_fd(assert(fd))
+    assert.is_false(testsock.is_closed(c, 0))
+    connect(port)
+    assert.equal(ur:wait(1), 1)
+    local op
+    op, _, fd = ur:consume()
+    add_fd(assert(fd))
+    assert.rawequal(op, uio)
 end
 
 function testcase.methods_after_gc()

@@ -28,6 +28,7 @@
 #include <linux/io_uring.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 // lualib
 #include <lauxlib.h>
 
@@ -48,8 +49,6 @@ typedef struct {
     unsigned *cq_tail;
     unsigned cq_entries;
     struct io_uring_cqe *cqes;
-    // number of cancel requests whose own completion has not been removed
-    unsigned ncancel;
 } ring_t;
 
 /**
@@ -93,54 +92,94 @@ struct io_uring_sqe *ring_get_sqe(ring_t *r);
 
 /**
  * @brief Queue the entry returned by the last call of ring_get_sqe().
+ *
+ * @return Position of the entry, for ring_nullify().
  */
-void ring_push_sqe(ring_t *r);
+unsigned ring_push_sqe(ring_t *r);
+
+/**
+ * @brief Turn a queued operation into one that does nothing.
+ *
+ * The operation still completes with the same user_data, and the result is 0.
+ *
+ * @param[in] pos       Value returned by ring_push_sqe().
+ * @param[in] user_data Value set to the entry. It must be unique among the
+ *                      operations that have not been completed.
+ * @return 1 if replaced, or 0 if the operation has already been submitted.
+ */
+int ring_nullify(ring_t *r, unsigned pos, uint64_t user_data);
 
 /**
  * @brief Queue a request to cancel the operation that has the user_data.
  *
- * The completion of the request itself is never visible to the caller. It is
- * identified by a user_data of 0, so operations must not use that value.
+ * The request itself also completes, with a user_data of 0.
  *
  * @return 0 on success. If there is no space, -1 with errno set.
  */
 int ring_cancel(ring_t *r, uint64_t user_data);
 
 /**
+ * @brief Submit the queued operations without waiting.
+ *
+ * Operations that cannot be submitted now stay in the queue.
+ */
+void ring_submit(ring_t *r);
+
+/**
  * @brief Submit the queued operations and wait for a completion.
  *
- * It does not wait if there is a completion already.
+ * It does not wait if there is a completion already, or if only some of the
+ * operations could be submitted.
  *
  * @param[in] sec Timeout in seconds. It waits forever if the value is negative.
- * @return Number of completions that ring_peek_cqe() can return. It is 0 if the
- *         timeout expired or a signal interrupted the wait. On failure, -1 with
- *         errno set.
+ * @return 1 if all operations have been submitted, even if the timeout expired
+ *         or a signal interrupted the wait after that. 0 if some of them remain
+ *         in the queue. On failure, -1 with errno set.
  */
 int ring_wait(ring_t *r, double sec);
 
 /**
- * @brief Get the oldest completion without removing it.
- *
- * @return NULL if there is no completion.
+ * @brief Get the number of completions in the completion queue.
  */
-const struct io_uring_cqe *ring_peek_cqe(ring_t *r);
+unsigned ring_count(ring_t *r);
 
 /**
- * @brief Remove the completion returned by ring_peek_cqe().
+ * @brief Get the nth completion from the oldest, without removing it.
+ *
+ * @param[in] nth It must be less than the value of ring_count().
+ */
+const struct io_uring_cqe *ring_get_cqe(ring_t *r, unsigned nth);
+
+/**
+ * @brief Remove the oldest completion.
  */
 void ring_pop_cqe(ring_t *r);
 
 typedef struct {
     ring_t ring;
+    // process that created the ring
+    pid_t pid;
     // number of operations not yet returned to the user
     int npending;
+    // number of completions to be handled internally: those of the discarded
+    // operations and of the cancel requests
+    unsigned nhidden;
+    // non-zero if the kernel has lost some completions
+    int lost;
 } uring_t;
 
 typedef struct {
     uring_t *ur;
-    // reference in the table of the ur while an operation is pending, otherwise
-    // LUA_NOREF
+    // reference in the table of the ur until the operation is completed and
+    // handled, otherwise LUA_NOREF
     int ref;
+    // position in the submission queue
+    unsigned pos;
+    // non-zero if the result of the operation is a new file descriptor
+    int has_fd;
+    // non-zero if the result must not be returned to the user. it is never
+    // cleared.
+    int discarded;
     // name of the last operation, used for error objects
     const char *op;
 } uring_io_t;
@@ -170,5 +209,23 @@ int uring_io_new_lua(lua_State *L);
  * @brief ur:consume()
  */
 int uring_io_consume_lua(lua_State *L);
+
+/**
+ * @brief Count the operations that ur:consume() can return.
+ *
+ * It handles the discarded operations at the head of the completion queue. If
+ * it returns 0, the queue is empty. This matters because the kernel does not
+ * wait while there is an entry in the queue.
+ *
+ * The uring must be at the index 1. This function may change errno.
+ */
+unsigned uring_count_results(lua_State *L, uring_t *ur);
+
+/**
+ * @brief Discard all operations and wait until they are completed.
+ *
+ * The uring must be at the index 1.
+ */
+void uring_discard_all(lua_State *L, uring_t *ur);
 
 #endif
