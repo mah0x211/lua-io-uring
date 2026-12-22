@@ -105,6 +105,41 @@ static int wait_lua(lua_State *L)
     return 1;
 }
 
+static int renew_lua(lua_State *L)
+{
+    uring_t *ur    = luaL_checkudata(L, 1, URING_MT);
+    pid_t pid      = getpid();
+    ring_t ring    = {0};
+    const char *op = "renew";
+
+    if (ur->pid == pid) {
+        lua_pushboolean(L, 1);
+        return 1;
+    } else if (!ur->pid) {
+        errno = EBADF;
+    } else {
+        // release the old ring first, because it is shared with the parent
+        // process and must not be used even if a new one cannot be created
+        if (ur->ring.fd != -1) {
+            ring_close(&ur->ring);
+            ur->nhidden = 0;
+            ur->lost    = 0;
+            uring_orphan_all(L, ur);
+        }
+        op = ring_open(&ring, ur->ring.sq_entries);
+    }
+    if (op) {
+        lua_pushboolean(L, 0);
+        lua_errno_new(L, errno, op);
+        return 2;
+    }
+
+    ur->ring = ring;
+    ur->pid  = pid;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 static int fd_lua(lua_State *L)
 {
     uring_t *ur = luaL_checkudata(L, 1, URING_MT);
@@ -134,6 +169,7 @@ static int gc_lua(lua_State *L)
         uring_discard_all(L, ur);
     }
     ring_close(&ur->ring);
+    ur->pid = 0;
     return 0;
 }
 
@@ -190,6 +226,7 @@ LUALIB_API int luaopen_io_uring(lua_State *L)
         {"consume", uring_io_consume_lua},
         {"fd",      fd_lua              },
         {"new_io",  uring_io_new_lua    },
+        {"renew",   renew_lua           },
         {"wait",    wait_lua            },
         {NULL,      NULL                }
     };

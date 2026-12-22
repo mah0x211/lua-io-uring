@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. `uring.new_buf()`, `ur:renew()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. `uring.new_buf()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -196,9 +196,15 @@ take one completed operation. the `uio` can be used for the next operation after
 
 ## ok, err = ur:renew()
 
-replace the ring held by the instance with a new one.
+replace the ring held by the instance with a new one of the same size, after the process has been forked. it does nothing if it is called in the process that created the ring.
 
-**NOTE:** this method must be called in the child process after forking the process. operations that were running at that time are not submitted again, because the parent process still owns them. in the child process, they are returned by the `ur:consume()` with the `ECANCELED` error.
+operations that had not been returned by the `ur:consume()` when the process was forked are not submitted again, because the parent process still owns them. in the child process, they are returned by the `ur:consume()` with the `ECANCELED` error.
+
+if this method fails, the instance has no ring until this method succeeds. in the meantime, the `ur:wait()` and the `prep_*` methods return the `EBADF` error, and the `ur:consume()` returns `nil`.
+
+**NOTE:** the ring is shared with the parent process until this method is called. in the child process, call this method before any other method, otherwise the operations of the parent process may be broken.
+
+**NOTE:** if an accepted connection had not been returned by the `ur:consume()` when the process was forked, its file descriptor remains open in the child process as well. consume all completed operations before forking the process.
 
 **Returns**
 
