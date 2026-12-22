@@ -4,3 +4,5 @@ coverage/
 *.gcda
 *.profraw
 src/config.h
+*.so
+impl
