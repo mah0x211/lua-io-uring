@@ -1,0 +1,428 @@
+# lua-io-uring
+
+[![test](https://github.com/mah0x211/lua-io-uring/actions/workflows/test.yml/badge.svg)](https://github.com/mah0x211/lua-io-uring/actions/workflows/test.yml)
+[![codecov](https://codecov.io/gh/mah0x211/lua-io-uring/branch/master/graph/badge.svg)](https://codecov.io/gh/mah0x211/lua-io-uring)
+
+io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
+
+**STATUS: this document is a draft specification. nothing is implemented yet.**
+
+this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
+
+
+## Installation
+
+```
+luarocks install io-uring
+```
+
+
+## Error Handling
+
+the functions and methods return the `error` object created by https://github.com/mah0x211/lua-errno module.
+
+
+## Usage
+
+```lua
+local uring = require('io.uring')
+local ur = assert(uring.new())
+local uio = assert(ur:new_io('stdin'))
+local buf = assert(uring.new_buf(4096))
+
+-- submit a read operation for the file descriptor 0 (stdin)
+assert(uio:prep_read(0, buf))
+-- wait until the operation is completed
+assert(ur:wait())
+
+local op, udata, n, err = ur:consume()
+while op do
+    if err then
+        print(udata, 'error:', err)
+    elseif n == 0 then
+        print(udata, 'end of file')
+    else
+        print(udata, n, buf:read())
+    end
+    op, udata, n, err = ur:consume()
+end
+```
+
+copy data from one descriptor to another through a single buffer, without creating a lua string.
+
+```lua
+local rio = assert(ur:new_io())
+local wio = assert(ur:new_io())
+local buf = assert(uring.new_buf(65536))
+local eof = false
+
+local function submit()
+    if not eof and not rio:is_pending() and buf:space() > 0 then
+        assert(rio:prep_read(infd, buf))
+    end
+    if not wio:is_pending() and #buf > 0 then
+        assert(wio:prep_write(outfd, buf))
+    end
+end
+
+submit()
+while #ur > 0 do
+    assert(ur:wait())
+    local op, _, n, err = ur:consume()
+    while op do
+        assert(not err, err)
+        if op == rio and n == 0 then
+            eof = true
+        end
+        op, _, n, err = ur:consume()
+    end
+    submit()
+end
+```
+
+
+## ok = uring.usable()
+
+it returns `true` if the io_uring is usable. it checks at runtime that a ring can be created and that the kernel supports all operations this module uses, because io_uring may be disabled by the system configuration or by a container.
+
+**Returns**
+
+- `ok:boolean`: `true` if the io_uring is usable.
+
+
+## ur, err = uring.new()
+
+create a new io_uring instance.
+
+**Returns**
+
+- `ur:uring?`: io_uring instance, or `nil` if error occurred.
+- `err:any`: error object.
+
+
+## buf, err = uring.new_buf( size )
+## buf, err = uring.new_buf( str )
+
+create a new `uring.buffer` instance.
+
+**Parameters**
+
+- `size:integer`: capacity in bytes. it must be greater than `0`, and the capacity never changes.
+- `str:string`: create a read-only buffer that already contains the `str`. the string is referenced, not copied.
+
+**Returns**
+
+- `buf:uring.buffer?`: `uring.buffer` instance, or `nil` if error occurred.
+- `err:any`: error object.
+
+
+## Metamethods of io_uring instance
+
+### __len
+
+return the number of operations that have been submitted by the `prep_*` methods and not yet returned by the `ur:consume()`. operations discarded by the `uio:discard()` are not included.
+
+### __tostring
+
+return the string representation of the io_uring instance.
+
+### __gc
+
+close the ring. buffers used by running operations are not released until the kernel has finished using them.
+
+
+## fd = ur:fd()
+
+get the file descriptor of the ring. it becomes readable when there is a completed operation, so it can be registered with another event loop such as epoll.
+
+**NOTE:** the file descriptor is owned by the instance, do not close it. it is changed by the `ur:renew()`.
+
+**Returns**
+
+- `fd:integer`: file descriptor.
+
+
+## uio = ur:new_io( [udata] )
+
+create a new `uring.io` instance.
+
+**Parameters**
+
+- `udata:any`: any value to associate with the instance.
+
+**Returns**
+
+- `uio:uring.io`: `uring.io` instance.
+
+
+## n, err = ur:wait( [sec] )
+
+submit the prepared operations, and wait until at least one operation is completed. if there are completed operations that have not been consumed, it returns immediately without discarding them.
+
+**Parameters**
+
+- `sec:number`: timeout in seconds. if the value is `nil` or `<0` then it waits forever. if the value is `0` then it submits operations and collects completions without waiting.
+
+**Returns**
+
+- `n:integer?`: the number of operations that can be consumed, or `nil` if error occurred. it is `0` if the timeout expired or the wait was interrupted by a signal.
+- `err:any`: error object. it reports only a failure of the ring itself. a failure of an operation is returned by the `ur:consume()`.
+
+
+## uio, udata, n, err = ur:consume()
+
+take one completed operation. the `uio` can be used for the next operation after this method has returned it.
+
+**Returns**
+
+- `uio:uring.io?`: `uring.io` instance, or `nil` if there is no completed operation.
+- `udata:any`: value associated with the `uio`.
+- `n:integer?`: result of the operation as follows, or `nil` if the operation failed.
+    - `prep_read`, `prep_recv`: number of bytes added to the buffer. `0` means the end of file, or that the peer has closed the connection.
+    - `prep_write`, `prep_send`: number of bytes removed from the buffer. it may be less than requested.
+    - `prep_accept`, `prep_openat`: new file descriptor.
+    - `prep_connect`, `prep_close`: `0`.
+- `err:any`: error object of the operation. it is `ECANCELED` if the operation was canceled.
+
+
+## ok, err = ur:renew()
+
+replace the ring held by the instance with a new one.
+
+**NOTE:** this method must be called in the child process after forking the process. operations that were running at that time are not submitted again, because the parent process still owns them. in the child process, they are returned by the `ur:consume()` with the `ECANCELED` error.
+
+**Returns**
+
+- `ok:boolean`: `true` on success.
+- `err:any`: error object.
+
+
+## `uring.io` instance
+
+`uring.io` instance runs one operation at a time. the `prep_*` methods can be called again after the previous operation has been returned by the `ur:consume()`. to run several operations at the same time, create an instance for each of them.
+
+the instance, its buffer and other arguments are kept referenced until the operation is completed.
+
+### Common return values of prep_* methods
+
+- `ok:boolean`: `true` if the operation was accepted.
+- `err:any`: error object. the operation is not submitted if any of the following errors is returned.
+    - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
+    - `ENOBUFS`: there is no space in the buffer to read into.
+    - `ENODATA`: there is no data in the buffer to write.
+    - `EPERM`: the buffer to read into is read-only.
+
+
+## ok, err = uio:prep_read( fd, buf [, count [, offset]] )
+
+read data from the file descriptor into the buffer.
+
+**Parameters**
+
+- `fd:integer`: file descriptor.
+- `buf:uring.buffer`: buffer to read into.
+- `count:integer`: maximum number of bytes to read. (default: contiguous space of the buffer)
+- `offset:integer`: offset in bytes from the beginning of the file. if `-1`, the file position is used and updated. (default: `-1`)
+
+**NOTE:** the file position may not be updated for a file opened with `O_DIRECT`. specify the `offset` explicitly in that case.
+
+
+## ok, err = uio:prep_write( fd, buf [, count [, offset]] )
+
+write data in the buffer to the file descriptor. the written data is removed from the buffer on completion, so if some data remains, just call this method again.
+
+**Parameters**
+
+- `fd:integer`: file descriptor.
+- `buf:uring.buffer`: buffer to write from.
+- `count:integer`: maximum number of bytes to write. (default: contiguous data of the buffer)
+- `offset:integer`: same as `uio:prep_read()`.
+
+**NOTE:** use the `uio:prep_send()` for sockets. this method raises `SIGPIPE` if the peer has closed the connection.
+
+
+## ok, err = uio:prep_recv( fd, buf [, count [, flags]] )
+
+receive data from the socket into the buffer.
+
+**Parameters**
+
+- `fd:integer`: socket file descriptor.
+- `buf:uring.buffer`: buffer to receive into.
+- `count:integer`: maximum number of bytes to receive. (default: contiguous space of the buffer)
+- `flags:integer`: `MSG_*` flags. (default: `0`)
+
+**NOTE:** as with `recv(2)`, a datagram that does not fit in the contiguous space is truncated. message boundaries are not recorded in the buffer.
+
+
+## ok, err = uio:prep_send( fd, buf [, count [, flags]] )
+
+send data in the buffer to the socket. it never raises `SIGPIPE`.
+
+**Parameters**
+
+- `fd:integer`: socket file descriptor.
+- `buf:uring.buffer`: buffer to send from.
+- `count:integer`: maximum number of bytes to send. (default: contiguous data of the buffer)
+- `flags:integer`: `MSG_*` flags. (default: `0`)
+
+
+## ok, err = uio:prep_accept( fd )
+
+accept a connection. as with the `acceptfd` method of [lua-net](https://github.com/mah0x211/lua-net), the close-on-exec flag is set on the new file descriptor, and it inherits the non-blocking mode of the `fd`.
+
+**Parameters**
+
+- `fd:integer`: file descriptor of the listening socket.
+
+**NOTE:** the `ECONNABORTED` error means that the connection was closed before it was accepted. the listening socket is still usable, so call this method again. use `getpeername(2)` to get the peer address.
+
+
+## ok, err = uio:prep_connect( fd, addr [, port] )
+
+connect the socket to the address. it succeeds if the socket is already connected. the format of the `addr` is determined by the address family of the `fd`, and names are not resolved.
+
+**Parameters**
+
+- `fd:integer`: socket file descriptor.
+- `addr:string`: numeric address for an IPv4 or IPv6 socket, or pathname for a unix domain socket. an IPv6 address can have a scope such as `fe80::1%eth0`, and a pathname starting with a NUL byte is an abstract socket name.
+- `port:integer`: port number. it is required for an IPv4 or IPv6 socket, and must be `nil` for a unix domain socket.
+
+
+## ok, err = uio:prep_openat( path [, mode [, perm [, dirfd]]] )
+
+open the file. the close-on-exec flag is set on the new file descriptor.
+
+**Parameters**
+
+- `path:string`: path of the file.
+- `mode:string`: mode string of `fopen(3)`. (default: `'r'`)
+- `perm:integer`: permissions of a newly created file. (default: `0666`, modified by the umask)
+- `dirfd:integer`: file descriptor of the directory that a relative path is based on. (default: current directory)
+
+
+## ok, err = uio:prep_close( fd )
+
+close the file descriptor.
+
+**Parameters**
+
+- `fd:integer`: file descriptor.
+
+
+## ok = uio:is_pending()
+
+return `true` from when an operation is accepted until it is returned by the `ur:consume()`.
+
+**Returns**
+
+- `ok:boolean`: `true` if the operation is pending.
+
+
+## udata = uio:udata( [udata] )
+
+get the associated value. if the argument is passed, even if it is `nil`, it replaces the value and returns the previous one.
+
+**Parameters**
+
+- `udata:any`: new value.
+
+**Returns**
+
+- `udata:any`: current value, or the previous value if replaced.
+
+
+## ok, err = uio:cancel()
+
+request cancellation of the pending operation. the request is submitted immediately, and the result is always returned by the `ur:consume()`: it is the `ECANCELED` error if canceled, or a normal result if the operation completed first.
+
+**NOTE:** call this method before closing a file descriptor that is used by a pending operation.
+
+**Returns**
+
+- `ok:boolean`: `true` if requested, or `false` if there is no pending operation or error occurred.
+- `err:any`: error object.
+
+
+## ok, err = uio:discard()
+
+abandon the pending operation when nobody will receive the result. it cancels the operation, and the `ur:consume()` never returns it. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. the `prep_close` is not canceled so that the file descriptor does not leak.
+
+**NOTE:** the instance cannot be used again if an operation was pending. the side of the buffer in use stays in use until the kernel has finished.
+
+**Returns**
+
+- `ok:boolean`: `true` on success.
+- `err:any`: error object.
+
+
+## `uring.buffer` instance
+
+`uring.buffer` instance is a fixed-size ring buffer based on [zring](https://github.com/mah0x211/zring).
+
+a buffer has two sides, and each side can be used by one operation at a time. the two sides are independent, so a buffer can be read into and written from at the same time.
+
+| side | used by |
+|---|---|
+| producer | `prep_read`, `prep_recv`, `buf:write` |
+| consumer | `prep_write`, `prep_send`, `buf:read` |
+
+the content of the buffer changes when the `ur:consume()` returns the operation. one operation transfers only one contiguous region, so it may transfer less than `#buf` or `buf:space()` when the data wraps around. an empty buffer that is not in use is rewound to the beginning, and its whole capacity becomes contiguous.
+
+
+## Metamethods of buffer instance
+
+### __len
+
+return the number of bytes stored in the buffer.
+
+### __tostring
+
+return the string representation of the buffer instance.
+
+
+## str, err = buf:read( [n] )
+
+take data from the buffer as a string.
+
+**Parameters**
+
+- `n:integer`: maximum number of bytes to take. (default: all data)
+
+**Returns**
+
+- `str:string?`: data, or `nil` if the buffer is empty or error occurred.
+- `err:any`: error object. `EINPROGRESS` if the consumer side is in use.
+
+
+## n, err = buf:write( str )
+
+append the string to the buffer. only the part that fits in the space is stored.
+
+**Parameters**
+
+- `str:string`: string to append.
+
+**Returns**
+
+- `n:integer?`: number of bytes stored, or `nil` if error occurred. it is `0` if there is no space.
+- `err:any`: error object. `EINPROGRESS` if the producer side is in use, or `EPERM` if the buffer is read-only.
+
+
+## n = buf:space()
+
+get the number of bytes that can be stored in the buffer. it is always `0` for a read-only buffer.
+
+**Returns**
+
+- `n:integer`: number of bytes.
+
+
+## ok, err = buf:clear()
+
+remove all data from the buffer.
+
+**Returns**
+
+- `ok:boolean`: `true` on success.
+- `err:any`: error object. `EINPROGRESS` if either side is in use.
