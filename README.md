@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. only `uring.usable()`, `uring.new()` and `ur:fd()` are implemented, and the rest of this document is a draft specification.**
+**STATUS: under development. `uring.new_buf()`, `ur:renew()`, `uio:cancel()`, `uio:discard()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -216,6 +216,7 @@ the instance, its buffer and other arguments are kept referenced until the opera
 
 - `ok:boolean`: `true` if the operation was accepted.
 - `err:any`: error object. the operation is not submitted if any of the following errors is returned.
+    - `EBUSY`: too many completed operations have not been consumed. call this method again after consuming them. this may occur on older kernels such as Linux 5.11.
     - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
     - `ENOBUFS`: there is no space in the buffer to read into.
     - `ENODATA`: there is no data in the buffer to write.
@@ -285,6 +286,8 @@ accept a connection. as with the `acceptfd` method of [lua-net](https://github.c
 - `fd:integer`: file descriptor of the listening socket.
 
 **NOTE:** the `ECONNABORTED` error means that the connection was closed before it was accepted. the listening socket is still usable, so call this method again. use `getpeername(2)` to get the peer address.
+
+**NOTE:** if the listening socket is in non-blocking mode, the operation may fail with the `EAGAIN` error when other processes accept connections from the same socket. call this method again in that case. on Linux 5.17 or earlier, it always fails with this error if there is no connection to accept, so use a socket in blocking mode. the operation waits for a connection without blocking the calling thread in either mode.
 
 
 ## ok, err = uio:prep_connect( fd, addr [, port] )
