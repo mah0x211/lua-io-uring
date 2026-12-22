@@ -30,7 +30,8 @@
 // lualib
 #include <lauxlib.h>
 
-#define URING_MT "io.uring"
+#define URING_MT    "io.uring"
+#define URING_IO_MT "io.uring.io"
 
 typedef struct {
     int fd;
@@ -38,6 +39,14 @@ typedef struct {
     size_t rings_size;
     struct io_uring_sqe *sqes;
     size_t sqes_size;
+    // pointers into the rings. the kernel updates the sq_head and the cq_tail.
+    unsigned *sq_head;
+    unsigned *sq_tail;
+    unsigned sq_entries;
+    unsigned *cq_head;
+    unsigned *cq_tail;
+    unsigned cq_entries;
+    struct io_uring_cqe *cqes;
 } ring_t;
 
 /**
@@ -67,5 +76,86 @@ void ring_close(ring_t *r);
  * @return 1 if supported, otherwise 0.
  */
 int ring_has_required_ops(ring_t *r);
+
+/**
+ * @brief Get an entry to describe an operation. All fields must be set.
+ *
+ * If the submission queue is full, the queued operations are submitted to make
+ * space. The entry is not queued until ring_push_sqe() is called, so it can be
+ * abandoned.
+ *
+ * @return NULL if there is still no space, with errno set.
+ */
+struct io_uring_sqe *ring_get_sqe(ring_t *r);
+
+/**
+ * @brief Queue the entry returned by the last call of ring_get_sqe().
+ */
+void ring_push_sqe(ring_t *r);
+
+/**
+ * @brief Submit the queued operations and wait for a completion.
+ *
+ * It does not wait if there is a completion already.
+ *
+ * @param[in] sec Timeout in seconds. It waits forever if the value is negative.
+ * @return Number of completions that ring_peek_cqe() can return. It is 0 if the
+ *         timeout expired or a signal interrupted the wait. On failure, -1 with
+ *         errno set.
+ */
+int ring_wait(ring_t *r, double sec);
+
+/**
+ * @brief Get the oldest completion without removing it.
+ *
+ * @return NULL if there is no completion.
+ */
+const struct io_uring_cqe *ring_peek_cqe(ring_t *r);
+
+/**
+ * @brief Remove the completion returned by ring_peek_cqe().
+ */
+void ring_pop_cqe(ring_t *r);
+
+typedef struct {
+    ring_t ring;
+    // number of operations not yet returned to the user
+    int npending;
+} uring_t;
+
+typedef struct {
+    uring_t *ur;
+    // reference in the table of the ur while an operation is pending, otherwise
+    // LUA_NOREF
+    int ref;
+    // name of the last operation, used for error objects
+    const char *op;
+} uring_io_t;
+
+// Each userdata has its own table to hold references. Unlike the registry, it
+// lets the garbage collector release an instance even if it and its operations
+// refer to each other.
+#if LUA_VERSION_NUM >= 502
+# define uring_getenv(L, idx) lua_getuservalue((L), (idx))
+# define uring_setenv(L, idx) lua_setuservalue((L), (idx))
+#else
+# define uring_getenv(L, idx) lua_getfenv((L), (idx))
+# define uring_setenv(L, idx) lua_setfenv((L), (idx))
+#endif
+
+/**
+ * @brief Create the metatable of the uring.io.
+ */
+void uring_io_init(lua_State *L);
+
+/**
+ * @brief ur:new_io( [udata] )
+ */
+int uring_io_new_lua(lua_State *L);
+
+/**
+ * @brief ur:consume()
+ */
+int uring_io_consume_lua(lua_State *L);
 
 #endif

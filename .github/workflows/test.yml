@@ -68,6 +68,7 @@ jobs:
       name: Install Tools
       run: |
         luarocks install testcase
+        cd test/testsock && luarocks make
     -
       name: Run Test
       run: |

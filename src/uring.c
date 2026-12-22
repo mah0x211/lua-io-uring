@@ -31,10 +31,32 @@
 // many entries.
 #define DEFAULT_SQ_ENTRIES 256
 
+static int wait_lua(lua_State *L)
+{
+    uring_t *ur = luaL_checkudata(L, 1, URING_MT);
+    double sec  = luaL_optnumber(L, 2, -1);
+    int n       = ring_wait(&ur->ring, sec);
+
+    if (n == -1) {
+        lua_pushnil(L);
+        lua_errno_new(L, errno, "wait");
+        return 2;
+    }
+    lua_pushinteger(L, n);
+    return 1;
+}
+
 static int fd_lua(lua_State *L)
 {
-    ring_t *r = luaL_checkudata(L, 1, URING_MT);
-    lua_pushinteger(L, r->fd);
+    uring_t *ur = luaL_checkudata(L, 1, URING_MT);
+    lua_pushinteger(L, ur->ring.fd);
+    return 1;
+}
+
+static int len_lua(lua_State *L)
+{
+    uring_t *ur = luaL_checkudata(L, 1, URING_MT);
+    lua_pushinteger(L, ur->npending);
     return 1;
 }
 
@@ -46,7 +68,8 @@ static int tostring_lua(lua_State *L)
 
 static int gc_lua(lua_State *L)
 {
-    ring_close(lua_touserdata(L, 1));
+    uring_t *ur = lua_touserdata(L, 1);
+    ring_close(&ur->ring);
     return 0;
 }
 
@@ -55,8 +78,15 @@ static int new_lua(lua_State *L)
     lua_Integer n    = luaL_optinteger(L, 1, DEFAULT_SQ_ENTRIES);
     // the kernel rejects 0, so use it for values that unsigned cannot represent
     unsigned entries = (n < 0 || n > INT_MAX) ? 0 : (unsigned)n;
-    ring_t *r        = lua_newuserdata(L, sizeof(ring_t));
-    const char *op   = ring_open(r, entries);
+    uring_t *ur      = lua_newuserdata(L, sizeof(uring_t));
+    const char *op   = NULL;
+
+    ur->npending = 0;
+    // create the table for the pending operations before opening the ring, as
+    // it may throw an error
+    lua_newtable(L);
+    uring_setenv(L, -2);
+    op = ring_open(&ur->ring, entries);
 
     if (op) {
         lua_pushnil(L);
@@ -85,15 +115,20 @@ LUALIB_API int luaopen_io_uring(lua_State *L)
 {
     struct luaL_Reg mmethod[] = {
         {"__gc",       gc_lua      },
+        {"__len",      len_lua     },
         {"__tostring", tostring_lua},
         {NULL,         NULL        }
     };
     struct luaL_Reg method[] = {
-        {"fd", fd_lua},
-        {NULL, NULL  }
+        {"consume", uring_io_consume_lua},
+        {"fd",      fd_lua              },
+        {"new_io",  uring_io_new_lua    },
+        {"wait",    wait_lua            },
+        {NULL,      NULL                }
     };
 
     lua_errno_loadlib(L);
+    uring_io_init(L);
 
     // create metatable
     luaL_newmetatable(L, URING_MT);

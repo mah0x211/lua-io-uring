@@ -23,6 +23,7 @@
 #include "lua_io_uring.h"
 // system
 #include <errno.h>
+#include <linux/time_types.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -43,6 +44,13 @@ static int sys_io_uring_register(int fd, unsigned opcode, void *arg,
                                  unsigned nr_args)
 {
     return (int)syscall(__NR_io_uring_register, fd, opcode, arg, nr_args);
+}
+
+static int sys_io_uring_enter(int fd, unsigned to_submit, unsigned min_complete,
+                              unsigned flags, const void *arg, size_t argsz)
+{
+    return (int)syscall(__NR_io_uring_enter, fd, to_submit, min_complete, flags,
+                        arg, argsz);
 }
 
 static void *map_ring(int fd, size_t size, off_t offset)
@@ -103,6 +111,20 @@ const char *ring_open(ring_t *r, unsigned entries)
         goto FAIL;
     }
 
+    char *ptr     = r->rings;
+    unsigned *idx = (unsigned *)(ptr + p.sq_off.array);
+    r->sq_head    = (unsigned *)(ptr + p.sq_off.head);
+    r->sq_tail    = (unsigned *)(ptr + p.sq_off.tail);
+    r->sq_entries = p.sq_entries;
+    r->cq_head    = (unsigned *)(ptr + p.cq_off.head);
+    r->cq_tail    = (unsigned *)(ptr + p.cq_off.tail);
+    r->cq_entries = p.cq_entries;
+    r->cqes       = (struct io_uring_cqe *)(ptr + p.cq_off.cqes);
+    // entries are always used in order, so this array never changes
+    for (unsigned i = 0; i < p.sq_entries; i++) {
+        idx[i] = i;
+    }
+
     return NULL;
 
 FAIL:
@@ -142,4 +164,112 @@ int ring_has_required_ops(ring_t *r)
         }
     }
     return 1;
+}
+
+// The head and the tail of a queue increase monotonically and wrap around as
+// unsigned integers, so the difference is always the number of entries.
+static unsigned count_queued(ring_t *r)
+{
+    return *r->sq_tail - __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+}
+
+static unsigned count_completed(ring_t *r)
+{
+    return __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE) - *r->cq_head;
+}
+
+struct io_uring_sqe *ring_get_sqe(ring_t *r)
+{
+    if (r->fd == -1) {
+        errno = EBADF;
+        return NULL;
+    }
+
+    unsigned n = count_queued(r);
+    if (n == r->sq_entries) {
+        int rc = sys_io_uring_enter(r->fd, n, 0, 0, NULL, 0);
+        if (rc == -1) {
+            return NULL;
+        } else if (count_queued(r) == r->sq_entries) {
+            errno = EAGAIN;
+            return NULL;
+        }
+    }
+
+    // sq_entries is a power of two
+    return &r->sqes[*r->sq_tail & (r->sq_entries - 1)];
+}
+
+void ring_push_sqe(ring_t *r)
+{
+    __atomic_store_n(r->sq_tail, *r->sq_tail + 1, __ATOMIC_RELEASE);
+}
+
+int ring_wait(ring_t *r, double sec)
+{
+    struct __kernel_timespec ts       = {0};
+    struct io_uring_getevents_arg arg = {0};
+    const unsigned flags = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
+
+    if (r->fd == -1) {
+        errno = EBADF;
+        return -1;
+    }
+
+    if (sec >= 0) {
+        // avoid an overflow in the conversion
+        if (sec > INT32_MAX) {
+            sec = INT32_MAX;
+        }
+        ts.tv_sec  = (int64_t)sec;
+        ts.tv_nsec = (long long)((sec - (double)ts.tv_sec) * 1000000000);
+        arg.ts     = (uintptr_t)&ts;
+    }
+
+    for (;;) {
+        unsigned nqueued = count_queued(r);
+        int rc           = 0;
+
+        if (count_completed(r)) {
+            // operations that cannot be submitted now stay in the queue, and
+            // the error is reported when there is nothing left to consume
+            if (nqueued) {
+                sys_io_uring_enter(r->fd, nqueued, 0, 0, NULL, 0);
+            }
+            return (int)count_completed(r);
+        }
+
+        // this also moves the completions that did not fit in the completion
+        // queue into it
+        rc = sys_io_uring_enter(r->fd, nqueued, (sec == 0) ? 0 : 1, flags, &arg,
+                                sizeof(arg));
+        if (rc == -1) {
+            unsigned n = count_completed(r);
+            // EBADR means that the kernel has lost some completions
+            if (errno == ETIME || errno == EINTR || (n && errno != EBADR)) {
+                return (int)n;
+            }
+            return -1;
+        } else if ((unsigned)rc == nqueued) {
+            // if any operation has been submitted, the kernel returns the
+            // number of them even if the timeout expired or a signal
+            // interrupted the wait
+            return (int)count_completed(r);
+        }
+        // the kernel does not wait if it submitted only some of the operations
+    }
+}
+
+const struct io_uring_cqe *ring_peek_cqe(ring_t *r)
+{
+    if (r->fd == -1 || !count_completed(r)) {
+        return NULL;
+    }
+    // cq_entries is a power of two
+    return &r->cqes[*r->cq_head & (r->cq_entries - 1)];
+}
+
+void ring_pop_cqe(ring_t *r)
+{
+    __atomic_store_n(r->cq_head, *r->cq_head + 1, __ATOMIC_RELEASE);
 }
