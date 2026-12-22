@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: this document is a draft specification. nothing is implemented yet.**
+**STATUS: under development. only `uring.usable()`, `uring.new()` and `ur:fd()` are implemented, and the rest of this document is a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -90,9 +90,18 @@ it returns `true` if the io_uring is usable. it checks at runtime that a ring ca
 - `ok:boolean`: `true` if the io_uring is usable.
 
 
-## ur, err = uring.new()
+## ur, err = uring.new( [sqsize] )
 
 create a new io_uring instance.
+
+**NOTE:** it throws an error if this module was built on a platform that does not support io_uring. use the `uring.usable()` to check it beforehand.
+
+**NOTE:** on Linux 5.11, the memory of the rings is counted against the `RLIMIT_MEMLOCK` limit of the user, and an `ENOMEM` error is returned if it exceeds the limit. the default size needs 32 KB, and a `sqsize` of `1024` needs 128 KB, which exceeds the limit of 64 KB used by some systems. in that case, raise the limit with `ulimit -l`. this does not apply to a process with the `CAP_IPC_LOCK` capability, nor to Linux 5.12 or later.
+
+**Parameters**
+
+- `sqsize:integer`: number of entries of the submission queue, from `1` to `32768`. the kernel rounds it up to a power of two, and creates a completion queue with twice as many entries. (default: `256`)
+    - it does not limit the number of operations running at the same time. however, a small completion queue makes canceling an operation slower when many operations are running. half the number of connections expected per instance is a reasonable value.
 
 **Returns**
 
