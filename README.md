@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. `uring.new_buf()`, `ur:renew()`, `uio:discard()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. `uring.new_buf()`, `ur:renew()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -137,7 +137,7 @@ return the string representation of the io_uring instance.
 
 ### __gc
 
-close the ring. buffers used by running operations are not released until the kernel has finished using them.
+discard all operations as with the `uio:discard()`, wait until the kernel has finished them, and close the ring. in a child process created by forking the process, it only closes the ring, because the operations belong to the parent process.
 
 
 ## fd = ur:fd()
@@ -217,6 +217,7 @@ the instance, its buffer and other arguments are kept referenced until the opera
 - `ok:boolean`: `true` if the operation was accepted.
 - `err:any`: error object. the operation is not submitted if any of the following errors is returned.
     - `EBUSY`: too many completed operations have not been consumed. call this method again after consuming them. this may occur on older kernels such as Linux 5.11.
+    - `EINVAL`: the `uio` has been discarded by the `uio:discard()`.
     - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
     - `ENOBUFS`: there is no space in the buffer to read into.
     - `ENODATA`: there is no data in the buffer to write.
@@ -324,7 +325,7 @@ close the file descriptor.
 
 ## ok = uio:is_pending()
 
-return `true` from when an operation is accepted until it is returned by the `ur:consume()`.
+return `true` from when an operation is accepted until it is returned by the `ur:consume()` or discarded by the `uio:discard()`.
 
 **Returns**
 
@@ -360,14 +361,18 @@ request cancellation of the pending operation. as with the `prep_*` methods, the
 
 ## ok, err = uio:discard()
 
-abandon the pending operation when nobody will receive the result. it cancels the operation, and the `ur:consume()` never returns it. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. the `prep_close` is not canceled so that the file descriptor does not leak.
+abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. the `prep_close` is not canceled so that the file descriptor does not leak.
+
+unlike the `uio:cancel()`, the file descriptor used by the operation can be closed immediately after this method returns `true`. an operation that has not been submitted yet is never executed.
+
+**NOTE:** the kernel keeps the file open until the operation is finished, even if the file descriptor has been closed. for example, a listening socket continues to accept connections until the request is submitted by the `ur:wait()`.
 
 **NOTE:** the instance cannot be used again if an operation was pending. the side of the buffer in use stays in use until the kernel has finished.
 
 **Returns**
 
-- `ok:boolean`: `true` on success.
-- `err:any`: error object.
+- `ok:boolean`: `true` on success. it is also `true` if there is no pending operation.
+- `err:any`: error object. the operation is still pending. `EBUSY` means the same as that of the `prep_*` methods.
 
 
 ## `uring.buffer` instance
