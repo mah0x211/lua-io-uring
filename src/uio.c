@@ -125,6 +125,13 @@ static int discard_op(uring_io_t *uio)
 {
     uring_t *ur = uio->ur;
 
+    if (uio->orphan) {
+        uio->discarded = 1;
+        ur->npending--;
+        ur->norphan--;
+        return 0;
+    }
+
     if (ring_nullify(&ur->ring, uio->pos, (uintptr_t)uio)) {
         uio->has_fd = 0;
     } else if (ring_cancel(&ur->ring, (uintptr_t)uio) == -1) {
@@ -205,6 +212,29 @@ static int is_hidden(const struct io_uring_cqe *cqe)
 }
 
 /**
+ * @brief Release the reference to the uring.io. This never throws an error.
+ */
+static void release_uio(lua_State *L, uring_io_t *uio)
+{
+    int ref = uio->ref;
+
+    uio->ref = LUA_NOREF;
+    uring_getenv(L, 1);
+    luaL_unref(L, -1, ref);
+    lua_pop(L, 1);
+}
+
+static void pop_orphan(lua_State *L, uring_t *ur)
+{
+    uring_io_t *uio = ur->orphans;
+
+    ur->orphans = uio->next;
+    uio->next   = NULL;
+    uio->orphan = 0;
+    release_uio(L, uio);
+}
+
+/**
  * @brief Handle the oldest completion without returning it to the user.
  */
 static void drop_result(lua_State *L, uring_t *ur)
@@ -222,16 +252,14 @@ static void drop_result(lua_State *L, uring_t *ur)
         if (uio->has_fd && cqe->res >= 0) {
             close(cqe->res);
         }
-        uring_getenv(L, 1);
-        luaL_unref(L, -1, uio->ref);
-        lua_pop(L, 1);
-        uio->ref = LUA_NOREF;
+        release_uio(L, uio);
     }
     ring_pop_cqe(&ur->ring);
 }
 
 /**
- * @brief Handle the hidden completions at the head of the queue.
+ * @brief Handle the hidden completions at the head of the queue, and the
+ *        discarded orphans at the head of the list.
  *
  * @return Number of the remaining completions.
  */
@@ -239,6 +267,9 @@ static unsigned skip_hidden(lua_State *L, uring_t *ur)
 {
     unsigned n = ring_count(&ur->ring);
 
+    while (ur->orphans && ur->orphans->discarded) {
+        pop_orphan(L, ur);
+    }
     while (n && ur->nhidden && is_hidden(ring_get_cqe(&ur->ring, 0))) {
         drop_result(L, ur);
         n--;
@@ -257,7 +288,26 @@ unsigned uring_count_results(lua_State *L, uring_t *ur)
             }
         }
     }
-    return n;
+    return n + ur->norphan;
+}
+
+void uring_orphan_all(lua_State *L, uring_t *ur)
+{
+    lua_settop(L, 1);
+    uring_getenv(L, 1);
+    lua_pushnil(L);
+    while (lua_next(L, 2)) {
+        // the table also contains integers managed by the luaL_ref
+        uring_io_t *uio = lua_touserdata(L, -1);
+        if (uio && !uio->orphan) {
+            uio->orphan = 1;
+            uio->next   = ur->orphans;
+            ur->orphans = uio;
+            ur->norphan += !uio->discarded;
+        }
+        lua_pop(L, 1);
+    }
+    lua_settop(L, 1);
 }
 
 /**
@@ -307,39 +357,56 @@ void uring_discard_all(lua_State *L, uring_t *ur)
     }
 }
 
+/**
+ * @brief Push the return values of the ur:consume().
+ */
+static int push_result(lua_State *L, uring_io_t *uio, int res)
+{
+    uring_getenv(L, 1);
+    lua_rawgeti(L, -1, uio->ref);
+    lua_replace(L, -2);
+    uring_getenv(L, -1);
+    lua_rawgeti(L, -1, ENV_UDATA);
+    lua_replace(L, -2);
+    if (res < 0) {
+        lua_pushnil(L);
+        lua_errno_new(L, -res, uio->op);
+        return 4;
+    }
+    lua_pushinteger(L, res);
+    return 3;
+}
+
 int uring_io_consume_lua(lua_State *L)
 {
-    uring_t *ur                    = luaL_checkudata(L, 1, URING_MT);
-    const struct io_uring_cqe *cqe = NULL;
-    uring_io_t *uio                = NULL;
-    int nres                       = 3;
+    uring_t *ur = luaL_checkudata(L, 1, URING_MT);
+    unsigned n  = 0;
+    int nres    = 0;
 
     lua_settop(L, 1);
-    if (ur->ring.fd == -1 || !skip_hidden(L, ur)) {
+    if (ur->ring.fd == -1) {
         lua_pushnil(L);
         return 1;
     }
+    n = skip_hidden(L, ur);
 
-    cqe = ring_get_cqe(&ur->ring, 0);
-    uio = get_uio(cqe);
-    uring_getenv(L, 1);
-    lua_rawgeti(L, 2, uio->ref);
-    uring_getenv(L, 3);
-    lua_rawgeti(L, 4, ENV_UDATA);
-    lua_remove(L, 4);
-    if (cqe->res < 0) {
-        lua_pushnil(L);
-        lua_errno_new(L, -cqe->res, uio->op);
-        nres = 4;
+    // an operation is released after the values are pushed, because pushing
+    // them may throw an error
+    if (ur->orphans) {
+        nres = push_result(L, ur->orphans, -ECANCELED);
+        ur->norphan--;
+        pop_orphan(L, ur);
+    } else if (n) {
+        const struct io_uring_cqe *cqe = ring_get_cqe(&ur->ring, 0);
+        uring_io_t *uio                = get_uio(cqe);
+        nres                           = push_result(L, uio, cqe->res);
+        release_uio(L, uio);
+        ring_pop_cqe(&ur->ring);
     } else {
-        lua_pushinteger(L, cqe->res);
+        lua_pushnil(L);
+        return 1;
     }
-
-    // nothing below throws an error, so the completion is never lost
-    luaL_unref(L, 2, uio->ref);
-    uio->ref = LUA_NOREF;
     ur->npending--;
-    ring_pop_cqe(&ur->ring);
     return nres;
 }
 

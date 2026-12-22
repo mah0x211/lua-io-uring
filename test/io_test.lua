@@ -7,6 +7,9 @@ if not uring.usable() then
 end
 
 local errno = require('errno')
+local close = require('testcase.close')
+local exit = require('testcase.exit').exit
+local fork = require('testcase.fork')
 local rlimit = require('testcase.rlimit')
 local nanotime = require('testcase.timer').nanotime
 local testsock = require('testsock')
@@ -27,9 +30,24 @@ local function connect(port)
     return add_fd(testsock.connect(port))
 end
 
+local function run_in_child(fn)
+    local p = assert(fork())
+    if p:is_child() then
+        -- the runner exits a forked process successfully even after an assertion
+        -- fails, so report the result explicitly
+        local ok, err = xpcall(fn, debug.traceback)
+        if not ok then
+            io.stderr:write(tostring(err), '\n')
+        end
+        exit(ok and 0 or 1)
+    end
+    local stat = assert(p:wait())
+    assert.equal(stat.exit, 0)
+end
+
 function testcase.after_each()
     for _, fd in ipairs(fds) do
-        testsock.close(fd)
+        assert(close(fd))
     end
     fds = {}
 end
@@ -406,7 +424,7 @@ function testcase.discard_and_close()
             assert.equal(ur:wait(0), 0)
         end
         assert.is_true(uio:discard())
-        testsock.close(lfd)
+        assert(close(lfd))
 
         -- test that neither the discarded operation nor its cancellation affects
         -- another socket that has the same descriptor number
@@ -677,13 +695,13 @@ function testcase.uring_collected_in_child_process()
     assert.equal(ur:wait(0), 1)
 
     -- test that the operations of the parent are not affected
-    assert.is_true(testsock.fork(function()
+    run_in_child(function()
         ur = nil
         uio = nil
         for _ = 1, 3 do
             collectgarbage('collect')
         end
-    end))
+    end)
     assert.equal(#ur, 2)
     assert.equal(ur:wait(0), 1)
     local _, _, fd = ur:consume()
@@ -695,6 +713,189 @@ function testcase.uring_collected_in_child_process()
     op, _, fd = ur:consume()
     add_fd(assert(fd))
     assert.rawequal(op, uio)
+end
+
+function testcase.renew()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local running = ur:new_io('running')
+    local queued = ur:new_io('queued')
+
+    assert(running:prep_accept(lfd))
+    assert.equal(ur:wait(0), 0)
+    assert(queued:prep_accept(lfd))
+
+    -- test that do nothing in the process that created the ring
+    local ringfd = ur:fd()
+    assert.is_true(ur:renew())
+    assert.equal(ur:fd(), ringfd)
+    assert.equal(#ur, 2)
+
+    run_in_child(function()
+        -- test that the operations are returned as canceled without waiting
+        assert.is_true(ur:renew())
+        assert.is_true(testsock.getflags(ur:fd()))
+        -- the descriptor of the old ring has been closed, so it can be reused
+        assert.less_or_equal(ur:fd(), ringfd)
+        assert.is_true(running:is_pending())
+        assert.equal(#ur, 2)
+        assert.equal(ur:wait(), 2)
+        local seen = {}
+        for i = 1, 2 do
+            local op, udata, fd, err = ur:consume()
+            assert.is_nil(fd)
+            assert.equal(err.type, errno.ECANCELED)
+            assert.is_false(op:is_pending())
+            assert.equal(#ur, 2 - i)
+            seen[udata] = op
+        end
+        assert.rawequal(seen.running, running)
+        assert.rawequal(seen.queued, queued)
+        assert.is_nil(ur:consume())
+        assert.equal(ur:wait(0), 0)
+
+        -- test that the uring can be used in the child process
+        local clfd, cport = listen()
+        assert(running:prep_accept(clfd))
+        connect(cport)
+        assert.equal(ur:wait(1), 1)
+        local op, udata, fd = ur:consume()
+        assert(fd)
+        assert.rawequal(op, running)
+        assert.equal(udata, 'running')
+
+        -- test that a second call does nothing
+        assert(queued:prep_accept(clfd))
+        assert.is_true(ur:renew())
+        assert.equal(ur:wait(0), 0)
+        assert.is_true(queued:is_pending())
+    end)
+
+    -- test that the operations of the parent process are not affected
+    assert.equal(#ur, 2)
+    assert.equal(ur:wait(0), 0)
+    connect(port)
+    connect(port)
+    for _ = 1, 2 do
+        assert.greater(assert(ur:wait(1)), 0)
+        local op, _, fd, err = ur:consume()
+        assert(op)
+        add_fd(assert(fd, err))
+    end
+    assert.equal(#ur, 0)
+end
+
+function testcase.renew_with_cancel_and_discard()
+    local ur = assert(uring.new())
+    local lfd = listen()
+    local uios = {}
+
+    for i = 1, 6 do
+        uios[i] = ur:new_io(i)
+        assert(uios[i]:prep_accept(lfd))
+    end
+    assert.equal(ur:wait(0), 0)
+    -- the completions of these requests must not be expected in the new ring
+    assert(uios[1]:cancel())
+    assert(uios[2]:discard())
+
+    run_in_child(function()
+        assert.is_true(ur:renew())
+        assert.equal(#ur, 5)
+
+        -- test that the operations can be canceled or discarded
+        assert.is_true(uios[3]:cancel())
+        assert.is_true(uios[4]:discard())
+        assert.is_false(uios[4]:is_pending())
+        assert.equal(#ur, 4)
+
+        -- test that the operations not yet returned are kept after forking
+        -- the process again
+        run_in_child(function()
+            assert.is_true(ur:renew())
+            assert.equal(#ur, 4)
+            assert.equal(ur:wait(), 4)
+        end)
+
+        assert.equal(ur:wait(), 4)
+        local seen = {}
+        local op, udata, _, err = ur:consume()
+        while op do
+            assert.equal(err.type, errno.ECANCELED)
+            assert.rawequal(op, uios[udata])
+            seen[udata] = true
+            op, udata, _, err = ur:consume()
+        end
+        assert.equal(seen, {
+            [1] = true,
+            [3] = true,
+            [5] = true,
+            [6] = true,
+        })
+        assert.equal(#ur, 0)
+
+        -- test that nothing remains to be waited for
+        local t = nanotime()
+        assert.equal(ur:wait(0.05), 0)
+        assert.greater_or_equal(nanotime() - t, 0.05)
+        assert(uios[1]:prep_accept(lfd))
+
+        -- test that instances are collected
+        local weak = setmetatable({
+            [ur] = true,
+            [uios[4]] = true,
+            [uios[5]] = true,
+        }, {
+            __mode = 'k',
+        })
+        ur, uios = nil, nil
+        for _ = 1, 3 do
+            collectgarbage('collect')
+        end
+        assert.is_nil(next(weak))
+    end)
+end
+
+function testcase.renew_with_error()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local uio = ur:new_io()
+
+    assert(uio:prep_accept(lfd))
+    assert.equal(ur:wait(0), 0)
+
+    run_in_child(function()
+        -- test that the ring of the parent process is not used even if a new
+        -- ring cannot be created
+        local lim = assert(rlimit('nofile'))
+        assert(rlimit('nofile', 0))
+        local ok, err = ur:renew()
+        assert(rlimit('nofile', lim.cur))
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EMFILE)
+        assert.equal(ur:fd(), -1)
+        assert.equal(#ur, 1)
+        local n
+        n, err = ur:wait(0)
+        assert.is_nil(n)
+        assert.equal(err.type, errno.EBADF)
+        ok, err = ur:new_io():prep_accept(lfd)
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EBADF)
+        assert.is_nil(ur:consume())
+
+        -- test that it can be called again
+        assert.is_true(ur:renew())
+        assert.equal(ur:wait(), 1)
+        local op, _, _, operr = ur:consume()
+        assert.rawequal(op, uio)
+        assert.equal(operr.type, errno.ECANCELED)
+    end)
+
+    connect(port)
+    assert.equal(ur:wait(1), 1)
+    local _, _, fd = ur:consume()
+    add_fd(assert(fd))
 end
 
 function testcase.methods_after_gc()
@@ -717,6 +918,7 @@ function testcase.methods_after_gc()
         getmetatable(obj).__gc = function()
             local ok, perr = uio:prep_accept(lfd)
             local canceled = uio:cancel()
+            local renewed, rerr = ur:renew()
             local n, werr = ur:wait(0)
             res = {
                 ok = ok,
@@ -724,6 +926,8 @@ function testcase.methods_after_gc()
                 n = n,
                 werr = werr,
                 canceled = canceled,
+                renewed = renewed,
+                rerr = rerr,
                 op = ur:consume(),
             }
         end
@@ -735,6 +939,8 @@ function testcase.methods_after_gc()
     assert.is_false(res.ok)
     assert.equal(res.perr.type, errno.EBADF)
     assert.is_false(res.canceled)
+    assert.is_false(res.renewed)
+    assert.equal(res.rerr.type, errno.EBADF)
     assert.is_nil(res.n)
     assert.equal(res.werr.type, errno.EBADF)
     assert.is_nil(res.op)
