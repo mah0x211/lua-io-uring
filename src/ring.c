@@ -173,55 +173,6 @@ static unsigned count_queued(ring_t *r)
     return *r->sq_tail - __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 }
 
-static unsigned count_completed(ring_t *r)
-{
-    return __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE) - *r->cq_head;
-}
-
-static const struct io_uring_cqe *head_cqe(ring_t *r)
-{
-    // cq_entries is a power of two
-    return &r->cqes[*r->cq_head & (r->cq_entries - 1)];
-}
-
-/**
- * @brief Remove the completions of the cancel requests at the head.
- *
- * @return Number of the remaining completions.
- */
-static unsigned skip_cancels(ring_t *r)
-{
-    unsigned n = count_completed(r);
-
-    while (n && r->ncancel && !head_cqe(r)->user_data) {
-        ring_pop_cqe(r);
-        r->ncancel--;
-        n--;
-    }
-    return n;
-}
-
-/**
- * @brief Count the completions, excluding those of the cancel requests.
- *
- * If it returns 0, the completion queue is empty. This matters because the
- * kernel does not wait while there is an entry in the queue.
- */
-static unsigned count_results(ring_t *r)
-{
-    unsigned n = skip_cancels(r);
-
-    if (r->ncancel) {
-        unsigned head = *r->cq_head;
-        for (unsigned tail = head + n; head != tail; head++) {
-            if (!r->cqes[head & (r->cq_entries - 1)].user_data) {
-                n--;
-            }
-        }
-    }
-    return n;
-}
-
 struct io_uring_sqe *ring_get_sqe(ring_t *r)
 {
     if (r->fd == -1) {
@@ -244,9 +195,31 @@ struct io_uring_sqe *ring_get_sqe(ring_t *r)
     return &r->sqes[*r->sq_tail & (r->sq_entries - 1)];
 }
 
-void ring_push_sqe(ring_t *r)
+unsigned ring_push_sqe(ring_t *r)
 {
-    __atomic_store_n(r->sq_tail, *r->sq_tail + 1, __ATOMIC_RELEASE);
+    unsigned pos = *r->sq_tail;
+    __atomic_store_n(r->sq_tail, pos + 1, __ATOMIC_RELEASE);
+    return pos;
+}
+
+int ring_nullify(ring_t *r, unsigned pos, uint64_t user_data)
+{
+    if (r->fd == -1) {
+        return 0;
+    }
+
+    unsigned head            = __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
+    struct io_uring_sqe *sqe = &r->sqes[pos & (r->sq_entries - 1)];
+    // the position wraps around, so check the user_data as well
+    if (pos - head >= *r->sq_tail - head || sqe->user_data != user_data) {
+        return 0;
+    }
+    // the kernel reads the entry only while this thread is submitting it
+    *sqe = (struct io_uring_sqe){
+        .opcode    = IORING_OP_NOP,
+        .user_data = user_data,
+    };
+    return 1;
 }
 
 int ring_cancel(ring_t *r, uint64_t user_data)
@@ -264,20 +237,23 @@ int ring_cancel(ring_t *r, uint64_t user_data)
         .addr   = user_data,
     };
     ring_push_sqe(r);
-    r->ncancel++;
     return 0;
+}
+
+void ring_submit(ring_t *r)
+{
+    unsigned n = count_queued(r);
+    if (n) {
+        sys_io_uring_enter(r->fd, n, 0, 0, NULL, 0);
+    }
 }
 
 int ring_wait(ring_t *r, double sec)
 {
     struct __kernel_timespec ts       = {0};
     struct io_uring_getevents_arg arg = {0};
-    const unsigned flags = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
-
-    if (r->fd == -1) {
-        errno = EBADF;
-        return -1;
-    }
+    unsigned nqueued                  = count_queued(r);
+    int rc                            = 0;
 
     if (sec >= 0) {
         // avoid an overflow in the conversion
@@ -289,48 +265,25 @@ int ring_wait(ring_t *r, double sec)
         arg.ts     = (uintptr_t)&ts;
     }
 
-    for (;;) {
-        unsigned nqueued = count_queued(r);
-        unsigned ncancel = 0;
-        unsigned n       = 0;
-        int rc           = 0;
-
-        if (count_results(r)) {
-            // operations that cannot be submitted now stay in the queue, and
-            // the error is reported when there is nothing left to consume
-            if (nqueued) {
-                sys_io_uring_enter(r->fd, nqueued, 0, 0, NULL, 0);
-            }
-            return (int)count_results(r);
-        }
-        ncancel = r->ncancel;
-
-        // this also moves the completions that did not fit in the completion
-        // queue into it
-        rc = sys_io_uring_enter(r->fd, nqueued, (sec == 0) ? 0 : 1, flags, &arg,
-                                sizeof(arg));
-        n  = count_results(r);
-        if (rc == -1) {
-            // EBADR means that the kernel has lost some completions
-            if (errno == ETIME || errno == EINTR || (n && errno != EBADR)) {
-                return (int)n;
-            }
-            return -1;
-        } else if ((unsigned)rc == nqueued && (n || r->ncancel == ncancel)) {
-            // if any operation has been submitted, the kernel returns the
-            // number of them even if the timeout expired or a signal
-            // interrupted the wait
-            return (int)n;
-        }
-        // the kernel does not wait if it submitted only some of the operations,
-        // or if a cancel request was completed. the latter happens right after
-        // the submission, so the timeout has not started to elapse
-    }
+    // this also moves the completions that did not fit in the completion queue
+    // into it
+    rc = sys_io_uring_enter(r->fd, nqueued, (sec == 0) ? 0 : 1,
+                            IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
+                            sizeof(arg));
+    // if any operation has been submitted, the kernel returns the number of
+    // them even if the timeout expired or a signal interrupted the wait
+    return (rc == -1) ? -1 : ((unsigned)rc == nqueued);
 }
 
-const struct io_uring_cqe *ring_peek_cqe(ring_t *r)
+unsigned ring_count(ring_t *r)
 {
-    return (r->fd == -1 || !skip_cancels(r)) ? NULL : head_cqe(r);
+    return __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE) - *r->cq_head;
+}
+
+const struct io_uring_cqe *ring_get_cqe(ring_t *r, unsigned nth)
+{
+    // cq_entries is a power of two
+    return &r->cqes[(*r->cq_head + nth) & (r->cq_entries - 1)];
 }
 
 void ring_pop_cqe(ring_t *r)

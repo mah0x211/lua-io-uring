@@ -28,10 +28,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 // lualib
 #include <lauxlib.h>
@@ -92,6 +94,40 @@ static int close_lua(lua_State *L)
     return 0;
 }
 
+// ok = is_closed( fd, msec ): wait until the peer closes the connection
+static int is_closed_lua(lua_State *L)
+{
+    struct pollfd pfd = {
+        .fd     = (int)luaL_checkinteger(L, 1),
+        .events = POLLIN,
+    };
+    int rc = poll(&pfd, 1, (int)luaL_checkinteger(L, 2));
+    char c = 0;
+
+    if (rc == -1) {
+        return fail(L, -1, "poll");
+    }
+    lua_pushboolean(L, rc == 1 && recv(pfd.fd, &c, 1, MSG_DONTWAIT) <= 0);
+    return 1;
+}
+
+// ok = fork( func ): call the func in a child process
+static int fork_lua(lua_State *L)
+{
+    int status = 0;
+    pid_t pid  = 0;
+
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    pid = fork();
+    if (pid == 0) {
+        _exit(lua_pcall(L, 0, 0, 0) ? 1 : 0);
+    } else if (pid == -1 || waitpid(pid, &status, 0) == -1) {
+        return fail(L, -1, "fork");
+    }
+    lua_pushboolean(L, WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    return 1;
+}
+
 // cloexec, nonblock = getflags( fd )
 static int getflags_lua(lua_State *L)
 {
@@ -131,12 +167,14 @@ static int alarm_lua(lua_State *L)
 LUALIB_API int luaopen_testsock(lua_State *L)
 {
     struct luaL_Reg func[] = {
-        {"alarm",    alarm_lua   },
-        {"close",    close_lua   },
-        {"connect",  connect_lua },
-        {"getflags", getflags_lua},
-        {"listen",   listen_lua  },
-        {NULL,       NULL        }
+        {"alarm",     alarm_lua    },
+        {"close",     close_lua    },
+        {"connect",   connect_lua  },
+        {"fork",      fork_lua     },
+        {"getflags",  getflags_lua },
+        {"is_closed", is_closed_lua},
+        {"listen",    listen_lua   },
+        {NULL,        NULL         }
     };
 
     lua_newtable(L);
