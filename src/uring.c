@@ -233,6 +233,7 @@ LUALIB_API int luaopen_io_uring(lua_State *L)
 
     lua_errno_loadlib(L);
     uring_io_init(L);
+    uring_buf_init(L);
 
     // create metatable
     luaL_newmetatable(L, URING_MT);
@@ -254,6 +255,8 @@ LUALIB_API int luaopen_io_uring(lua_State *L)
     lua_newtable(L);
     lua_pushcfunction(L, new_lua);
     lua_setfield(L, -2, "new");
+    lua_pushcfunction(L, uring_buf_new_lua);
+    lua_setfield(L, -2, "new_buf");
     lua_pushcfunction(L, usable_lua);
     lua_setfield(L, -2, "usable");
     return 1;
