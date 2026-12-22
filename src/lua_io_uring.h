@@ -27,6 +27,7 @@
 // system
 #include <linux/io_uring.h>
 #include <stddef.h>
+#include <stdint.h>
 // lualib
 #include <lauxlib.h>
 
@@ -47,6 +48,8 @@ typedef struct {
     unsigned *cq_tail;
     unsigned cq_entries;
     struct io_uring_cqe *cqes;
+    // number of cancel requests whose own completion has not been removed
+    unsigned ncancel;
 } ring_t;
 
 /**
@@ -92,6 +95,16 @@ struct io_uring_sqe *ring_get_sqe(ring_t *r);
  * @brief Queue the entry returned by the last call of ring_get_sqe().
  */
 void ring_push_sqe(ring_t *r);
+
+/**
+ * @brief Queue a request to cancel the operation that has the user_data.
+ *
+ * The completion of the request itself is never visible to the caller. It is
+ * identified by a user_data of 0, so operations must not use that value.
+ *
+ * @return 0 on success. If there is no space, -1 with errno set.
+ */
+int ring_cancel(ring_t *r, uint64_t user_data);
 
 /**
  * @brief Submit the queued operations and wait for a completion.
