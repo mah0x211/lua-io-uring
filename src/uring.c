@@ -24,6 +24,8 @@
 // system
 #include <errno.h>
 #include <limits.h>
+#include <time.h>
+#include <unistd.h>
 // depmods
 #include <lua_errno.h>
 
@@ -31,11 +33,68 @@
 // many entries.
 #define DEFAULT_SQ_ENTRIES 256
 
+static double now(void)
+{
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1000000000;
+}
+
+/**
+ * @return Number of operations that can be consumed. On failure, -1 with errno
+ *         set.
+ */
+static int wait_result(lua_State *L, uring_t *ur, double sec)
+{
+    double deadline = 0;
+
+    if (ur->ring.fd == -1) {
+        errno = EBADF;
+        return -1;
+    } else if (uring_count_results(L, ur)) {
+        // a failure of the submission is reported when there is nothing left
+        // to consume
+        ring_submit(&ur->ring);
+        return (int)uring_count_results(L, ur);
+    }
+
+    if (sec > 0 && ur->nhidden) {
+        deadline = now() + sec;
+    }
+    for (;;) {
+        unsigned nhidden = ur->nhidden;
+        int rc           = ring_wait(&ur->ring, sec);
+        int err          = errno;
+        unsigned n       = uring_count_results(L, ur);
+
+        if (rc == -1) {
+            // EBADR means that the kernel has lost some completions
+            if (err == EBADR) {
+                ur->lost = 1;
+            } else if (n || err == ETIME || err == EINTR) {
+                return (int)n;
+            }
+            errno = err;
+            return -1;
+        } else if (n || (rc == 1 && ur->nhidden == nhidden)) {
+            return (int)n;
+        }
+        // some operations remain in the queue, or the wait has been ended by a
+        // completion that is not visible to the user
+        if (deadline > 0) {
+            sec = deadline - now();
+            if (sec < 0) {
+                sec = 0;
+            }
+        }
+    }
+}
+
 static int wait_lua(lua_State *L)
 {
     uring_t *ur = luaL_checkudata(L, 1, URING_MT);
     double sec  = luaL_optnumber(L, 2, -1);
-    int n       = ring_wait(&ur->ring, sec);
+    int n       = wait_result(L, ur, sec);
 
     if (n == -1) {
         lua_pushnil(L);
@@ -69,6 +128,11 @@ static int tostring_lua(lua_State *L)
 static int gc_lua(lua_State *L)
 {
     uring_t *ur = lua_touserdata(L, 1);
+
+    // if the process has been forked, the operations belong to the parent
+    if (ur->ring.fd != -1 && ur->pid == getpid()) {
+        uring_discard_all(L, ur);
+    }
     ring_close(&ur->ring);
     return 0;
 }
@@ -81,7 +145,10 @@ static int new_lua(lua_State *L)
     uring_t *ur      = lua_newuserdata(L, sizeof(uring_t));
     const char *op   = NULL;
 
-    ur->npending = 0;
+    *ur = (uring_t){
+        .ring.fd = -1,
+        .pid     = getpid(),
+    };
     // create the table for the pending operations before opening the ring, as
     // it may throw an error
     lua_newtable(L);
