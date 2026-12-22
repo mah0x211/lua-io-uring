@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. `uring.new_buf()`, `ur:renew()`, `uio:cancel()`, `uio:discard()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. `uring.new_buf()`, `ur:renew()`, `uio:discard()` and the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -191,7 +191,7 @@ take one completed operation. the `uio` can be used for the next operation after
     - `prep_write`, `prep_send`: number of bytes removed from the buffer. it may be less than requested.
     - `prep_accept`, `prep_openat`: new file descriptor.
     - `prep_connect`, `prep_close`: `0`.
-- `err:any`: error object of the operation. it is `ECANCELED` if the operation was canceled.
+- `err:any`: error object of the operation. it is `ECANCELED` if the operation was canceled, or `EINTR` if it was interrupted while a kernel thread was blocked by it.
 
 
 ## ok, err = ur:renew()
@@ -346,14 +346,16 @@ get the associated value. if the argument is passed, even if it is `nil`, it rep
 
 ## ok, err = uio:cancel()
 
-request cancellation of the pending operation. the request is submitted immediately, and the result is always returned by the `ur:consume()`: it is the `ECANCELED` error if canceled, or a normal result if the operation completed first.
+request cancellation of the pending operation. as with the `prep_*` methods, the request is submitted by the `ur:wait()`. the result of the operation is always returned by the `ur:consume()`: it is the `ECANCELED` error if canceled, or a normal result if the operation completed first.
 
-**NOTE:** call this method before closing a file descriptor that is used by a pending operation.
+**NOTE:** if a kernel thread is blocked by the operation, canceling it results in the `EINTR` error. it is returned as it is, because the same error also occurs without canceling, for example when the process is stopped by `SIGSTOP`.
+
+**NOTE:** to close a file descriptor that is used by a pending operation, call this method and close the file descriptor after the `ur:consume()` has returned the operation. if it is closed earlier, the operation may run on another file that has been opened with the same descriptor number.
 
 **Returns**
 
 - `ok:boolean`: `true` if requested, or `false` if there is no pending operation or error occurred.
-- `err:any`: error object.
+- `err:any`: error object. the operation is still pending. `EBUSY` means the same as that of the `prep_*` methods.
 
 
 ## ok, err = uio:discard()

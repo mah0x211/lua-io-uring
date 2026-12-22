@@ -161,6 +161,158 @@ function testcase.prep_accept_with_error()
     assert.match(err, 'number expected')
 end
 
+function testcase.cancel()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local uio = ur:new_io('hello')
+
+    -- test that return false without an error if there is no pending operation
+    local ok, err = uio:cancel()
+    assert.is_false(ok)
+    assert.is_nil(err)
+
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        assert(uio:prep_accept(lfd))
+        if submitted then
+            assert.equal(ur:wait(0), 0)
+        end
+
+        -- test that the operation is pending until it is consumed
+        assert.is_true(uio:cancel())
+        assert.is_true(uio:is_pending())
+        assert.equal(#ur, 1)
+
+        -- test that only the operation is returned with ECANCELED
+        assert.equal(ur:wait(1), 1)
+        local op, udata, fd, operr = ur:consume()
+        assert.rawequal(op, uio)
+        assert.equal(udata, 'hello')
+        assert.is_nil(fd)
+        assert.equal(operr.type, errno.ECANCELED)
+        assert.is_false(uio:is_pending())
+        assert.equal(#ur, 0)
+        assert.is_nil(ur:consume())
+        assert.equal(ur:wait(0), 0)
+    end
+
+    -- test that the uring.io can be used again
+    assert(uio:prep_accept(lfd))
+    connect(port)
+    assert.equal(ur:wait(1), 1)
+    local _, _, fd = ur:consume()
+    add_fd(assert(fd))
+end
+
+function testcase.cancel_completed_operation()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local uio = ur:new_io()
+
+    -- test that return the result if the operation has been completed
+    connect(port)
+    assert(uio:prep_accept(lfd))
+    assert.equal(ur:wait(1), 1)
+    assert.is_true(uio:cancel())
+    assert.equal(ur:wait(1), 1)
+    local op, _, fd = ur:consume()
+    add_fd(assert(fd))
+    assert.rawequal(op, uio)
+    -- the completion of the request follows that of the operation
+    assert.is_nil(ur:consume())
+    assert.equal(#ur, 0)
+
+    -- test that wait is not woken up by the cancel request itself
+    connect(port)
+    assert(uio:prep_accept(lfd))
+    assert.equal(ur:wait(1), 1)
+    assert.is_true(uio:cancel())
+    _, _, fd = ur:consume()
+    add_fd(assert(fd))
+    local t = nanotime()
+    assert.equal(ur:wait(0.05), 0)
+    assert.greater_or_equal(nanotime() - t, 0.05)
+
+    -- test that the request does not cancel the operation prepared after it
+    connect(port)
+    assert(uio:prep_accept(lfd))
+    assert.equal(ur:wait(1), 1)
+    assert.is_true(uio:cancel())
+    _, _, fd = ur:consume()
+    add_fd(assert(fd))
+    assert(uio:prep_accept(lfd))
+    assert.equal(ur:wait(0.05), 0)
+    assert.is_true(uio:is_pending())
+    connect(port)
+    assert.equal(ur:wait(1), 1)
+    _, _, fd = ur:consume()
+    add_fd(assert(fd))
+end
+
+function testcase.cancel_more_operations_than_queue_sizes()
+    -- the submission queue has 4 entries, and the completion queue has 8
+    local ur = assert(uring.new(4))
+    local lfd, port = listen()
+    local nop = 100
+    local uios = {}
+
+    for i = 1, nop do
+        uios[i] = ur:new_io(i)
+        assert(uios[i]:prep_accept(lfd))
+    end
+    assert.equal(ur:wait(0), 0)
+
+    -- test that every operation is returned exactly once, and only the
+    -- requested ones are canceled
+    for i = 1, nop, 2 do
+        local ok, err = uios[i]:cancel()
+        while not ok do
+            -- older kernels refuse requests until completions are consumed
+            assert.equal(err.type, errno.EBUSY)
+            local op, udata, _, operr = ur:consume()
+            assert(op)
+            assert.equal(operr.type, errno.ECANCELED)
+            uios[udata] = false
+            ok, err = uios[i]:cancel()
+        end
+    end
+    local n = assert(ur:wait(0))
+    while n > 0 do
+        -- test that wait returns the exact number of operations
+        for _ = 1, n do
+            local op, udata, fd, err = ur:consume()
+            assert.rawequal(op, uios[udata])
+            assert.is_nil(fd)
+            assert.equal(err.type, errno.ECANCELED)
+            assert.equal(udata % 2, 1)
+            uios[udata] = false
+        end
+        n = assert(ur:wait(0))
+    end
+    assert.equal(#ur, nop / 2)
+
+    -- test that the other operations are still running
+    for _ = 1, nop / 2 do
+        connect(port)
+    end
+    while #ur > 0 do
+        assert.greater(assert(ur:wait(1)), 0)
+        local op, udata, fd, err = ur:consume()
+        while op do
+            add_fd(assert(fd, err))
+            assert.equal(udata % 2, 0)
+            assert.rawequal(op, uios[udata])
+            uios[udata] = false
+            op, udata, fd, err = ur:consume()
+        end
+    end
+    for i = 1, nop do
+        assert.is_false(uios[i])
+    end
+end
+
 function testcase.wait_timeout()
     local ur = assert(uring.new())
     local lfd = listen()
@@ -317,12 +469,14 @@ function testcase.methods_after_gc()
         local uio = ur:new_io()
         getmetatable(obj).__gc = function()
             local ok, perr = uio:prep_accept(lfd)
+            local canceled = uio:cancel()
             local n, werr = ur:wait(0)
             res = {
                 ok = ok,
                 perr = perr,
                 n = n,
                 werr = werr,
+                canceled = canceled,
                 op = ur:consume(),
             }
         end
@@ -333,6 +487,7 @@ function testcase.methods_after_gc()
     assert.is_table(res)
     assert.is_false(res.ok)
     assert.equal(res.perr.type, errno.EBADF)
+    assert.is_false(res.canceled)
     assert.is_nil(res.n)
     assert.equal(res.werr.type, errno.EBADF)
     assert.is_nil(res.op)
