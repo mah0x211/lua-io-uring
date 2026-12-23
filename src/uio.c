@@ -53,13 +53,23 @@ static int is_taking(uint8_t opcode)
 }
 
 /**
+ * @brief Return whether the operation uses a buffer.
+ */
+static int is_transfer(uint8_t opcode)
+{
+    return is_taking(opcode) || opcode == IORING_OP_READ ||
+           opcode == IORING_OP_RECV;
+}
+
+/**
  * @brief Queue the operation described by the sqe.
  *
- * It keeps the uring.io at the index 1 and the userdata at the index mem_idx
+ * It keeps the uring.io at the index 1 and the value at the index mem_idx
  * referenced until the operation is consumed.
  *
- * @param[in] mem_idx Index of the userdata that holds the memory used by the
- *                    operation, or 0. It is a buffer except for the connect.
+ * @param[in] mem_idx Index of the value that holds the memory used by the
+ *                    operation, or 0. If the operation transfers data, it must
+ *                    be a buffer.
  */
 static int submit_op(lua_State *L, uring_io_t *uio,
                      const struct io_uring_sqe *desc, const char *op,
@@ -82,12 +92,13 @@ static int submit_op(lua_State *L, uring_io_t *uio,
     lua_rawgeti(L, -1, ENV_URING);
     uring_getenv(L, -1);
     lua_pushvalue(L, 1);
-    uio->ref     = luaL_ref(L, -2);
-    uio->op      = op;
-    uio->opcode  = desc->opcode;
-    uio->has_fd  = desc->opcode == IORING_OP_ACCEPT;
+    uio->ref    = luaL_ref(L, -2);
+    uio->op     = op;
+    uio->opcode = desc->opcode;
+    uio->has_fd =
+        desc->opcode == IORING_OP_ACCEPT || desc->opcode == IORING_OP_OPENAT;
     uio->has_mem = mem_idx != 0;
-    if (mem_idx && desc->opcode != IORING_OP_CONNECT) {
+    if (is_transfer(desc->opcode)) {
         uio->buf = lua_touserdata(L, mem_idx);
         if (is_taking(desc->opcode)) {
             uio->buf->taking = 1;
@@ -178,6 +189,81 @@ static int prep_connect_lua(lua_State *L)
                          .off    = addr.len,
                      },
                      "connect", 5);
+}
+
+/**
+ * @brief Convert the mode string of the fopen(3).
+ *
+ * @return Flags of the open(2), or -1 if the string is invalid.
+ */
+static int parse_mode(const char *mode, size_t len)
+{
+    int flags  = 0;
+    int access = O_WRONLY;
+
+    switch (*mode) {
+    case 'r':
+        access = O_RDONLY;
+        break;
+    case 'w':
+        flags = O_CREAT | O_TRUNC;
+        break;
+    case 'a':
+        flags = O_CREAT | O_APPEND;
+        break;
+    default:
+        return -1;
+    }
+
+    for (size_t i = 1; i < len; i++) {
+        switch (mode[i]) {
+        case '+':
+            access = O_RDWR;
+            break;
+        case 'b':
+        case 'e':
+            // the close-on-exec flag is always set
+            break;
+        case 'x':
+            if (flags & O_CREAT) {
+                flags |= O_EXCL;
+                break;
+            }
+            // fall through
+        default:
+            return -1;
+        }
+    }
+    return flags | access;
+}
+
+static int prep_openat_lua(lua_State *L)
+{
+    uring_io_t *uio  = luaL_checkudata(L, 1, URING_IO_MT);
+    size_t len       = 0;
+    const char *path = luaL_checklstring(L, 2, &len);
+    size_t modelen   = 0;
+    const char *mode = luaL_optlstring(L, 3, "r", &modelen);
+    lua_Integer perm = luaL_optinteger(L, 4, 0666);
+    int dirfd        = (int)luaL_optinteger(L, 5, AT_FDCWD);
+    int flags        = parse_mode(mode, modelen);
+    int err          = check_usable(uio);
+
+    if (err) {
+        return push_error(L, err, "openat");
+    } else if (flags == -1 || perm < 0 || perm > 07777 || strlen(path) != len) {
+        return push_error(L, EINVAL, "openat");
+    }
+    return submit_op(
+        L, uio,
+        &(struct io_uring_sqe){
+            .opcode     = IORING_OP_OPENAT,
+            .fd         = dirfd,
+            .addr       = (uintptr_t)path,
+            .len        = (unsigned)perm,
+            .open_flags = (unsigned)flags | O_CLOEXEC | O_LARGEFILE,
+        },
+        "openat", 2);
 }
 
 /**
@@ -645,6 +731,10 @@ int uring_io_consume_lua(lua_State *L)
         if (res == -EISCONN && uio->opcode == IORING_OP_CONNECT) {
             // the socket has already been connected
             res = 0;
+        } else if (res <= -512 && res >= -516) {
+            // the kernel returns an internal error number such as ERESTARTSYS
+            // if the open is interrupted
+            res = -EINTR;
         }
         nres = push_result(L, uio, res);
         finish_op(L, uio, res);
@@ -687,6 +777,7 @@ void uring_io_init(lua_State *L)
         {"is_pending",   is_pending_lua  },
         {"prep_accept",  prep_accept_lua },
         {"prep_connect", prep_connect_lua},
+        {"prep_openat",  prep_openat_lua },
         {"prep_read",    prep_read_lua   },
         {"prep_recv",    prep_recv_lua   },
         {"prep_send",    prep_send_lua   },

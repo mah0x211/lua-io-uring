@@ -39,6 +39,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -238,6 +239,22 @@ static int send_lua(lua_State *L)
     return 0;
 }
 
+// mkfifo( path ): create a named pipe
+static int mkfifo_lua(lua_State *L)
+{
+    if (mkfifo(luaL_checkstring(L, 1), 0600) == -1) {
+        return fail(L, -1, "mkfifo");
+    }
+    return 0;
+}
+
+// mask = umask( mask ): set the umask, and return the previous one
+static int umask_lua(lua_State *L)
+{
+    lua_pushinteger(L, umask((mode_t)luaL_checkinteger(L, 1)));
+    return 1;
+}
+
 // inject_error( name, errno ): make a function of io_uring always fail in this
 // process. it cannot be undone.
 //  - submit: submission of operations
@@ -289,8 +306,10 @@ LUALIB_API int luaopen_testsock(lua_State *L)
         {"is_closed",    is_closed_lua   },
         {"listen",       listen_lua      },
         {"listen_unix",  listen_unix_lua },
+        {"mkfifo",       mkfifo_lua      },
         {"send",         send_lua        },
         {"socket",       socket_lua      },
+        {"umask",        umask_lua       },
         {NULL,           NULL            }
     };
 

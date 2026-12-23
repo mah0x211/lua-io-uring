@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `uio:prep_openat()` and `uio:prep_close()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `uio:prep_close()` is not implemented yet, and its description is a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -351,9 +351,15 @@ open the file. the close-on-exec flag is set on the new file descriptor.
 **Parameters**
 
 - `path:string`: path of the file.
-- `mode:string`: mode string of `fopen(3)`. (default: `'r'`)
-- `perm:integer`: permissions of a newly created file. (default: `0666`, modified by the umask)
+- `mode:string`: mode string of `fopen(3)`. it starts with `r`, `w` or `a`, followed by any of `+` for reading and writing, `x` to fail if the file already exists, `b` and `e`. the `x` cannot be used with `r`, and the `b` and `e` have no effect. (default: `'r'`)
+- `perm:integer`: permissions of a newly created file, from `0` to `07777` in octal. (default: `0666` in octal, modified by the umask)
 - `dirfd:integer`: file descriptor of the directory that a relative path is based on. (default: current directory)
+
+**NOTE:** the current directory, the `dirfd` and the umask are used when the operation runs after it is submitted, not when this method is called. do not change them or close the `dirfd` until the operation is completed.
+
+**NOTE:** the operation may create or truncate the file even if it is canceled or discarded.
+
+**NOTE:** opening a named pipe with the mode `r` may complete before the other end is opened, depending on the kernel. in that case, reading from it returns `0` as if it were the end of file. use the mode `r+` to wait for data.
 
 
 ## ok, err = uio:prep_close( fd )
