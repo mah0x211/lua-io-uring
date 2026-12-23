@@ -11,6 +11,7 @@ local close = require('testcase.close')
 local exit = require('testcase.exit').exit
 local fork = require('testcase.fork')
 local rlimit = require('testcase.rlimit')
+local socketpair = require('testcase.socketpair')
 local nanotime = require('testcase.timer').nanotime
 local testsock = require('testsock')
 
@@ -177,6 +178,369 @@ function testcase.prep_accept_with_error()
     -- test that throws an error if the descriptor is not an integer
     err = assert.throws(uio.prep_accept, uio, 'foo')
     assert.match(err, 'number expected')
+end
+
+local function new_file(str)
+    local f = assert(io.tmpfile())
+    assert(f:write(str))
+    assert(f:flush())
+    assert(f:seek('set', 0))
+    return f, testsock.fileno(f)
+end
+
+local function consume(ur, uio)
+    assert.equal(ur:wait(1), 1)
+    local op, _, n, err = ur:consume()
+    assert.rawequal(op, uio)
+    return n, err
+end
+
+function testcase.prep_read()
+    local ur = assert(uring.new())
+    local f, fd = new_file('hello world')
+    local uio = ur:new_io()
+    local buf = assert(uring.new_buf(8))
+
+    -- test that the data is added when the operation is consumed
+    assert.is_true(uio:prep_read(fd, buf))
+    assert.is_true(uio:is_pending())
+    assert.equal(ur:wait(1), 1)
+    assert.equal(#buf, 0)
+    local op, _, n, err = ur:consume()
+    assert.rawequal(op, uio)
+    assert.equal(n, 8)
+    assert.is_nil(err)
+    assert.equal(#buf, 8)
+    assert.equal(buf:read(), 'hello wo')
+
+    -- test that the file position is updated
+    assert(uio:prep_read(fd, buf))
+    assert.equal(consume(ur, uio), 3)
+    assert.equal(buf:read(), 'rld')
+
+    -- test that return 0 at the end of file
+    assert(uio:prep_read(fd, buf))
+    n, err = consume(ur, uio)
+    assert.equal(n, 0)
+    assert.is_nil(err)
+    assert.equal(#buf, 0)
+
+    -- test that read from the offset up to the count without updating the
+    -- file position
+    assert(uio:prep_read(fd, buf, 5, 6))
+    assert.equal(consume(ur, uio), 5)
+    assert.equal(buf:read(), 'world')
+    assert(f:seek('set', 1))
+    assert(uio:prep_read(fd, buf, 2, 0))
+    assert.equal(consume(ur, uio), 2)
+    assert(uio:prep_read(fd, buf, 3))
+    assert.equal(consume(ur, uio), 3)
+    assert.equal(buf:read(), 'heell')
+    f:close()
+end
+
+function testcase.prep_read_with_wrapped_buffer()
+    local ur = assert(uring.new())
+    local f, fd = new_file('0123456789abcdef')
+    local uio = ur:new_io()
+    local buf = assert(uring.new_buf(8))
+
+    -- test that only the contiguous space is used
+    assert.equal(buf:write('ABCDEF'), 6)
+    assert.equal(buf:read(4), 'ABCD')
+    assert.equal(buf:space(), 6)
+    assert(uio:prep_read(fd, buf))
+    assert.equal(consume(ur, uio), 2)
+    assert(uio:prep_read(fd, buf, 100))
+    assert.equal(consume(ur, uio), 4)
+    assert.equal(buf:space(), 0)
+    assert.equal(buf:read(), 'EF012345')
+
+    -- test that the whole capacity is used after the buffer becomes empty
+    assert(uio:prep_read(fd, buf))
+    assert.equal(consume(ur, uio), 8)
+    assert.equal(buf:read(3), '678')
+    assert.equal(buf:read(), '9abcd')
+    f:close()
+end
+
+function testcase.prep_read_with_error()
+    local ur = assert(uring.new())
+    local f, fd = new_file('hello')
+    local uio = ur:new_io()
+    local buf = assert(uring.new_buf(4))
+    local full = assert(uring.new_buf(1))
+    assert.equal(full:write('x'), 1)
+
+    -- test that return an error if the operation is not acceptable
+    for _, v in ipairs({
+        {
+            errno = errno.EPERM,
+            buf = assert(uring.new_buf('foo')),
+        },
+        {
+            errno = errno.ENOBUFS,
+            buf = full,
+        },
+        {
+            errno = errno.EINVAL,
+            buf = buf,
+            count = 0,
+        },
+        {
+            errno = errno.EINVAL,
+            buf = buf,
+            count = -1,
+        },
+    }) do
+        local ok, err = uio:prep_read(fd, v.buf, v.count)
+        assert.is_false(ok)
+        assert.equal(err.type, v.errno)
+        assert.is_false(uio:is_pending())
+        assert.equal(#ur, 0)
+    end
+
+    -- test that the error of the operation is returned by consume, and the
+    -- buffer is available again
+    assert(uio:prep_read(-1, buf))
+    local n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.EBADF)
+    assert.equal(#buf, 0)
+    assert(uio:prep_read(fd, buf))
+    assert.equal(consume(ur, uio), 4)
+    assert.equal(buf:read(), 'hell')
+
+    -- test that throws an error if the arguments are invalid
+    err = assert.throws(uio.prep_read, uio, fd)
+    assert.match(err, 'io.uring.buffer expected')
+    err = assert.throws(uio.prep_read, uio, fd, uio)
+    assert.match(err, 'io.uring.buffer expected')
+    f:close()
+end
+
+function testcase.prep_read_with_buffer_in_use()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local buf = assert(uring.new_buf(8))
+
+    for _, nonblock in ipairs({
+        false,
+        true,
+    }) do
+        local sock, peer = assert(socketpair(nonblock))
+        assert.equal(buf:write('foobar'), 6)
+        assert(uio:prep_read(sock:fd(), buf))
+        if nonblock and ur:wait(0) == 1 then
+            -- Linux 5.14 or earlier does not wait for data
+            local _, _, _, err = ur:consume()
+            assert.equal(err.type, errno.EAGAIN)
+            assert(buf:clear())
+            break
+        end
+        assert.equal(ur:wait(0), 0)
+
+        -- test that nothing can be added or cleared by others
+        local ok, err = ur:new_io():prep_read(sock:fd(), buf)
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EINPROGRESS)
+        ok, err = buf:clear()
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EINPROGRESS)
+        local n
+        n, err = buf:write('x')
+        assert.is_nil(n)
+        assert.equal(err.type, errno.EINPROGRESS)
+
+        -- test that the data can be taken, even if the buffer becomes empty
+        assert.equal(buf:read(3), 'foo')
+        assert.equal(buf:read(), 'bar')
+        assert.is_nil(buf:read())
+        assert(peer:write('hello'))
+        assert.equal(consume(ur, uio), 2)
+        assert.equal(buf:read(), 'he')
+
+        -- test that the buffer is available again
+        assert(uio:prep_read(sock:fd(), buf))
+        assert.equal(consume(ur, uio), 3)
+        assert.equal(buf:write('!'), 1)
+        assert.equal(buf:read(), 'llo!')
+
+        -- test that return 0 if the peer has closed the connection
+        assert(uio:prep_read(sock:fd(), buf))
+        assert.equal(ur:wait(0), 0)
+        peer:close()
+        assert.equal(consume(ur, uio), 0)
+        assert.is_true(buf:clear())
+        sock:close()
+    end
+end
+
+function testcase.prep_read_with_cancel_and_discard()
+    local ur = assert(uring.new())
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(8))
+
+    -- test that the buffer is available after the canceled operation is consumed
+    local uio = ur:new_io()
+    assert.equal(buf:write('foo'), 3)
+    assert(uio:prep_read(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert(uio:cancel())
+    local n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.ECANCELED)
+    assert.equal(buf:write('bar'), 3)
+    assert.equal(buf:read(), 'foobar')
+
+    -- test that the whole capacity is used after the operation is finished, even
+    -- if the buffer became empty while it was in use
+    assert.equal(buf:write('foo'), 3)
+    assert(uio:prep_read(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert.equal(buf:read(), 'foo')
+    assert(uio:cancel())
+    n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.ECANCELED)
+    assert(peer:write('12345678'))
+    assert(uio:prep_read(sock:fd(), buf, 2 ^ 31))
+    assert.equal(consume(ur, uio), 8)
+    assert.equal(buf:read(), '12345678')
+
+    -- test that the buffer is available immediately if the discarded operation
+    -- has not been submitted
+    uio = ur:new_io()
+    assert(uio:prep_read(sock:fd(), buf))
+    assert(uio:discard())
+    assert.equal(buf:write('foo'), 3)
+    assert.equal(ur:wait(0), 0)
+    assert.equal(buf:read(), 'foo')
+
+    -- test that the buffer is in use until the discarded operation is finished
+    uio = ur:new_io()
+    assert(uio:prep_read(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert(uio:discard())
+    n, err = buf:write('foo')
+    assert.is_nil(n)
+    assert.equal(err.type, errno.EINPROGRESS)
+    assert.equal(ur:wait(0), 0)
+    assert.equal(buf:write('foo'), 3)
+    assert.equal(buf:read(), 'foo')
+
+    -- test that the data read by the discarded operation is not added
+    uio = ur:new_io()
+    assert(uio:prep_read(sock:fd(), buf))
+    assert(peer:write('hello'))
+    assert.equal(ur:wait(1), 1)
+    assert(uio:discard())
+    assert.equal(ur:wait(0), 0)
+    assert.equal(#buf, 0)
+    assert.equal(buf:write('foobarbaz'), 8)
+    assert.equal(buf:read(), 'foobarba')
+end
+
+function testcase.prep_read_with_renew()
+    local ur = assert(uring.new())
+    local sock, peer = assert(socketpair())
+    local uio = ur:new_io()
+    local buf = assert(uring.new_buf(8))
+
+    assert.equal(buf:write('foo'), 3)
+    assert(uio:prep_read(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+
+    run_in_child(function()
+        -- test that the buffer is available after the operation is consumed
+        assert.is_true(ur:renew())
+        local _, err = buf:write('x')
+        assert.equal(err.type, errno.EINPROGRESS)
+        _, err = consume(ur, uio)
+        assert.equal(err.type, errno.ECANCELED)
+        assert.equal(buf:write('bar'), 3)
+        assert.equal(buf:read(), 'foobar')
+    end)
+
+    -- test that the operation of the parent process is not affected
+    assert(peer:write('hello'))
+    assert.equal(consume(ur, uio), 5)
+    assert.equal(buf:read(), 'foohello')
+end
+
+function testcase.buffer_is_referenced_while_in_use()
+    local ur = assert(uring.new())
+    local sock, peer = assert(socketpair())
+    local weak = setmetatable({}, {
+        __mode = 'k',
+    })
+    local uio = ur:new_io()
+
+    local function start(r, io)
+        local buf = assert(uring.new_buf(1024 * 1024))
+        weak[buf] = true
+        assert(io:prep_read(sock:fd(), buf))
+        assert.is_true(io:is_pending())
+        assert.greater(#r, 0)
+    end
+
+    local function count()
+        collectgarbage('collect')
+        collectgarbage('collect')
+        local n = 0
+        for _ in pairs(weak) do
+            n = n + 1
+        end
+        return n
+    end
+
+    -- test that the buffer is referenced until the operation is consumed
+    start(ur, uio)
+    assert.equal(ur:wait(0), 0)
+    assert.equal(count(), 1)
+    assert(peer:write('hello'))
+    assert.equal(ur:wait(1), 1)
+    assert.equal(count(), 1)
+    assert.equal(consume(ur, uio), 5)
+    assert.equal(count(), 0)
+
+    -- test that the buffer is released even if the operation is discarded
+    -- before it is submitted
+    start(ur, uio)
+    assert(uio:discard())
+    assert.equal(ur:wait(0), 0)
+    assert.equal(count(), 0)
+
+    -- test that everything is collected while the operation is running
+    do
+        local other = assert(uring.new())
+        weak[other] = true
+        start(other, other:new_io())
+        assert.equal(other:wait(0), 0)
+        assert(peer:write('hello'))
+    end
+    assert.equal(count(), 0)
+
+    -- test that the buffer is available again after the uring is collected,
+    -- whether or not the operation has been submitted
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        local buf = assert(uring.new_buf(8))
+        do
+            local other = assert(uring.new())
+            assert(other:new_io():prep_read(-1, buf))
+            if submitted then
+                assert.equal(other:wait(1), 1)
+            end
+        end
+        local _, err = buf:write('foo')
+        assert.equal(err.type, errno.EINPROGRESS)
+        assert.equal(count(), 0)
+        assert.equal(buf:write('foo'), 3)
+        assert.equal(buf:read(), 'foo')
+    end
 end
 
 function testcase.cancel()
