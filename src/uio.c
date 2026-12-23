@@ -36,6 +36,16 @@
 #define ENV_URING 1
 #define ENV_UDATA 2
 #define ENV_MEM   3
+#define ENV_VEC   4
+
+// maximum number of regions that the kernel accepts for an operation
+#define MAX_REGIONS 1024
+
+// description of the regions to be written or sent by an operation
+typedef struct {
+    struct msghdr msg;
+    struct iovec iov[];
+} vec_t;
 
 static int push_error(lua_State *L, int err, const char *op)
 {
@@ -45,11 +55,21 @@ static int push_error(lua_State *L, int err, const char *op)
 }
 
 /**
+ * @brief Return whether the operation takes data from two or more regions of
+ *        the buffer.
+ */
+static int is_vectored(uint8_t opcode)
+{
+    return opcode == IORING_OP_WRITEV || opcode == IORING_OP_SENDMSG;
+}
+
+/**
  * @brief Return whether the operation takes data from the buffer.
  */
 static int is_taking(uint8_t opcode)
 {
-    return opcode == IORING_OP_WRITE || opcode == IORING_OP_SEND;
+    return opcode == IORING_OP_WRITE || opcode == IORING_OP_SEND ||
+           is_vectored(opcode);
 }
 
 /**
@@ -69,13 +89,15 @@ static int is_transfer(uint8_t opcode)
  *
  * @param[in] mem_idx Index of the value that holds the memory used by the
  *                    operation, or 0. If the operation transfers data, it must
- *                    be a buffer.
+ *                    be a buffer. If it is vectored, the vec_t must be at the
+ *                    top of the stack.
  */
 static int submit_op(lua_State *L, uring_io_t *uio,
                      const struct io_uring_sqe *desc, const char *op,
                      int mem_idx)
 {
     struct io_uring_sqe *sqe = ring_get_sqe(&uio->ur->ring);
+    int vec_idx              = lua_gettop(L);
 
     if (!sqe) {
         return push_error(L, errno, op);
@@ -88,6 +110,10 @@ static int submit_op(lua_State *L, uring_io_t *uio,
     if (mem_idx) {
         lua_pushvalue(L, mem_idx);
         lua_rawseti(L, -2, ENV_MEM);
+    }
+    if (is_vectored(desc->opcode)) {
+        lua_pushvalue(L, vec_idx);
+        lua_rawseti(L, -2, ENV_VEC);
     }
     lua_rawgeti(L, -1, ENV_URING);
     uring_getenv(L, -1);
@@ -285,6 +311,38 @@ static int prep_openat_lua(lua_State *L)
 }
 
 /**
+ * @brief Submit an operation that takes data from the n regions of the buffer.
+ *
+ * The buffer must be at the index 3.
+ *
+ * @param[in] desc Operation for a single region.
+ */
+static int submit_vectored(lua_State *L, uring_io_t *uio,
+                           const struct io_uring_sqe *desc, const char *op,
+                           size_t count, int n)
+{
+    struct io_uring_sqe sqe = *desc;
+    vec_t *vec =
+        lua_newuserdata(L, sizeof(vec_t) + (size_t)n * sizeof(struct iovec));
+
+    vec->msg = (struct msghdr){
+        .msg_iov    = vec->iov,
+        .msg_iovlen = (size_t)n,
+    };
+    uring_buf_get_regions(lua_touserdata(L, 3), count, vec->iov, n);
+    if (desc->opcode == IORING_OP_SEND) {
+        sqe.opcode = IORING_OP_SENDMSG;
+        sqe.addr   = (uintptr_t)&vec->msg;
+        sqe.len    = 1;
+    } else {
+        sqe.opcode = IORING_OP_WRITEV;
+        sqe.addr   = (uintptr_t)vec->iov;
+        sqe.len    = (unsigned)n;
+    }
+    return submit_op(L, uio, &sqe, op, 3);
+}
+
+/**
  * @brief Prepare an operation that transfers data between the fd and a buffer.
  *
  * The arguments are uio, fd, buf [, count [, opt]], and the opt is the offset
@@ -300,6 +358,8 @@ static int prep_transfer(lua_State *L, uint8_t opcode, const char *op)
     lua_Integer opt   = luaL_optinteger(L, 5, is_socket ? 0 : -1);
     int err           = check_usable(uio);
     struct iovec iov  = {0};
+    int nregion       = 1;
+    struct io_uring_sqe desc;
 
     if (err) {
         return push_error(L, err, op);
@@ -323,23 +383,28 @@ static int prep_transfer(lua_State *L, uint8_t opcode, const char *op)
     if (count > INT_MAX) {
         count = INT_MAX;
     }
-    if ((size_t)count > iov.iov_len) {
+    if (is_taking(opcode)) {
+        nregion = uring_buf_get_regions(buf, (size_t)count, NULL, MAX_REGIONS);
+    }
+    if (nregion == 1 && (size_t)count > iov.iov_len) {
         count = (lua_Integer)iov.iov_len;
     }
     if (opcode == IORING_OP_SEND) {
         // older kernels such as Linux 5.11 raise SIGPIPE without this
         opt |= MSG_NOSIGNAL;
     }
-    return submit_op(L, uio,
-                     &(struct io_uring_sqe){
-                         .opcode    = opcode,
-                         .fd        = fd,
-                         .addr      = (uintptr_t)iov.iov_base,
-                         .len       = (unsigned)count,
-                         .off       = is_socket ? 0 : (uint64_t)opt,
-                         .msg_flags = is_socket ? (uint32_t)opt : 0,
-                     },
-                     op, 3);
+    desc = (struct io_uring_sqe){
+        .opcode    = opcode,
+        .fd        = fd,
+        .addr      = (uintptr_t)iov.iov_base,
+        .len       = (unsigned)count,
+        .off       = is_socket ? 0 : (uint64_t)opt,
+        .msg_flags = is_socket ? (uint32_t)opt : 0,
+    };
+    if (nregion > 1) {
+        return submit_vectored(L, uio, &desc, op, (size_t)count, nregion);
+    }
+    return submit_op(L, uio, &desc, op, 3);
 }
 
 static int prep_read_lua(lua_State *L)
@@ -511,6 +576,10 @@ static void finish_op(lua_State *L, uring_io_t *uio, int res)
         }
         lua_pushnil(L);
         lua_rawseti(L, -2, ENV_MEM);
+        if (is_vectored(uio->opcode)) {
+            lua_pushnil(L);
+            lua_rawseti(L, -2, ENV_VEC);
+        }
         lua_pop(L, 2);
     }
     luaL_unref(L, -1, ref);

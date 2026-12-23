@@ -383,6 +383,18 @@ void uring_buf_end_add(uring_buf_t *buf, size_t n);
 int uring_buf_get_data(uring_buf_t *buf, struct iovec *data);
 
 /**
+ * @brief Get the contiguous regions that hold the data at the beginning of the
+ *        buffer.
+ *
+ * @param[in]  count Maximum number of bytes in total.
+ * @param[out] iov   Array of the regions, or NULL to only count them.
+ * @param[in]  max   Maximum number of regions.
+ * @return Number of regions.
+ */
+int uring_buf_get_regions(uring_buf_t *buf, size_t count, struct iovec *iov,
+                          int max);
+
+/**
  * @brief Finish the operation that was taking data from the buffer.
  *
  * The data is not removed. Use uring_buf_remove() for that.
