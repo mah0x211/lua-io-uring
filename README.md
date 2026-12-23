@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()`, `uio:prep_read()`, `uio:prep_write()`, `uio:prep_recv()` and `uio:prep_send()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `uio:prep_openat()` and `uio:prep_close()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -240,7 +240,7 @@ the instance, its buffer and other arguments are kept referenced until the opera
 - `ok:boolean`: `true` if the operation was accepted.
 - `err:any`: error object. the operation is not submitted if any of the following errors is returned.
     - `EBUSY`: too many completed operations have not been consumed. call this method again after consuming them. this may occur on older kernels such as Linux 5.11.
-    - `EINVAL`: the `uio` has been discarded by the `uio:discard()`, or the `count` is less than `1`.
+    - `EINVAL`: the `uio` has been discarded by the `uio:discard()`, or an argument is invalid, for example the `count` is less than `1`.
     - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
     - `ENOBUFS`: there is no space in the buffer to read into.
     - `ENODATA`: there is no data in the buffer to write.
@@ -336,6 +336,12 @@ connect the socket to the address. it succeeds if the socket is already connecte
 - `fd:integer`: socket file descriptor.
 - `addr:string`: numeric address for an IPv4 or IPv6 socket, or pathname for a unix domain socket. an IPv6 address can have a scope such as `fe80::1%eth0`, and a pathname starting with a NUL byte is an abstract socket name.
 - `port:integer`: port number. it is required for an IPv4 or IPv6 socket, and must be `nil` for a unix domain socket.
+
+in addition to the common errors, the following errors are returned without submitting the operation: `ENAMETOOLONG` if the pathname or the abstract socket name is too long, `ENODEV` if the interface of the scope does not exist, `EAFNOSUPPORT` if the address family of the `fd` is not supported, and `EBADF` or `ENOTSOCK` if the `fd` is not a socket.
+
+**NOTE:** the connection may be established even after the operation is canceled, because the kernel does not stop connecting. close the file descriptor and create a new socket to connect again.
+
+**NOTE:** the operation waits for the connection even if an IPv4 or IPv6 socket is in non-blocking mode. however, if a unix domain socket is in non-blocking mode, the operation fails with the `EAGAIN` error when the backlog of the listening socket is full, so use a socket in blocking mode. in that case, a kernel thread is blocked until the connection is queued.
 
 
 ## ok, err = uio:prep_openat( path [, mode [, perm [, dirfd]]] )

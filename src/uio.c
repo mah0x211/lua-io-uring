@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
 // depmods
@@ -34,7 +35,7 @@
 // indexes in the table of the uring.io
 #define ENV_URING 1
 #define ENV_UDATA 2
-#define ENV_BUF   3
+#define ENV_MEM   3
 
 static int push_error(lua_State *L, int err, const char *op)
 {
@@ -54,14 +55,15 @@ static int is_taking(uint8_t opcode)
 /**
  * @brief Queue the operation described by the sqe.
  *
- * It keeps the uring.io at the index 1 and the buffer at the index buf_idx
+ * It keeps the uring.io at the index 1 and the userdata at the index mem_idx
  * referenced until the operation is consumed.
  *
- * @param[in] buf_idx Index of the buffer used by the operation, or 0.
+ * @param[in] mem_idx Index of the userdata that holds the memory used by the
+ *                    operation, or 0. It is a buffer except for the connect.
  */
 static int submit_op(lua_State *L, uring_io_t *uio,
                      const struct io_uring_sqe *desc, const char *op,
-                     int buf_idx)
+                     int mem_idx)
 {
     struct io_uring_sqe *sqe = ring_get_sqe(&uio->ur->ring);
 
@@ -73,21 +75,21 @@ static int submit_op(lua_State *L, uring_io_t *uio,
 
     // this may throw an error, so do it before queueing the operation
     uring_getenv(L, 1);
-    if (buf_idx) {
-        lua_pushvalue(L, buf_idx);
-        lua_rawseti(L, -2, ENV_BUF);
+    if (mem_idx) {
+        lua_pushvalue(L, mem_idx);
+        lua_rawseti(L, -2, ENV_MEM);
     }
     lua_rawgeti(L, -1, ENV_URING);
     uring_getenv(L, -1);
     lua_pushvalue(L, 1);
-    uio->ref    = luaL_ref(L, -2);
-    uio->op     = op;
-    uio->has_fd = desc->opcode == IORING_OP_ACCEPT;
-    if (buf_idx) {
-        uio->buf     = lua_touserdata(L, buf_idx);
-        uio->has_buf = 1;
-        uio->taking  = is_taking(desc->opcode);
-        if (uio->taking) {
+    uio->ref     = luaL_ref(L, -2);
+    uio->op      = op;
+    uio->opcode  = desc->opcode;
+    uio->has_fd  = desc->opcode == IORING_OP_ACCEPT;
+    uio->has_mem = mem_idx != 0;
+    if (mem_idx && desc->opcode != IORING_OP_CONNECT) {
+        uio->buf = lua_touserdata(L, mem_idx);
+        if (is_taking(desc->opcode)) {
             uio->buf->taking = 1;
         } else {
             uio->buf->adding = 1;
@@ -136,6 +138,46 @@ static int prep_accept_lua(lua_State *L)
                 SOCK_CLOEXEC | ((flg & O_NONBLOCK) ? SOCK_NONBLOCK : 0),
         },
         "accept", 0);
+}
+
+static int prep_connect_lua(lua_State *L)
+{
+    uring_io_t *uio  = luaL_checkudata(L, 1, URING_IO_MT);
+    int fd           = (int)luaL_checkinteger(L, 2);
+    size_t len       = 0;
+    const char *str  = luaL_checklstring(L, 3, &len);
+    int has_port     = !lua_isnoneornil(L, 4);
+    lua_Integer port = has_port ? luaL_checkinteger(L, 4) : -1;
+    int err          = check_usable(uio);
+    int family       = 0;
+    socklen_t optlen = sizeof(family);
+    uring_addr_t addr;
+    void *mem = NULL;
+
+    if (err) {
+        return push_error(L, err, "connect");
+    } else if (has_port && (port < 0 || port > UINT16_MAX)) {
+        return push_error(L, EINVAL, "connect");
+    } else if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &optlen) == -1) {
+        return push_error(L, errno, "connect");
+    }
+    err = uring_addr_parse(&addr, family, str, len, (int)port);
+    if (err) {
+        return push_error(L, err, "connect");
+    }
+
+    // the kernel reads the address when the operation is submitted or later
+    lua_settop(L, 4);
+    mem = lua_newuserdata(L, addr.len);
+    memcpy(mem, &addr.u, addr.len);
+    return submit_op(L, uio,
+                     &(struct io_uring_sqe){
+                         .opcode = IORING_OP_CONNECT,
+                         .fd     = fd,
+                         .addr   = (uintptr_t)mem,
+                         .off    = addr.len,
+                     },
+                     "connect", 5);
 }
 
 /**
@@ -226,7 +268,7 @@ static int is_pending(uring_io_t *uio)
  */
 static void release_buf(uring_io_t *uio)
 {
-    if (uio->taking) {
+    if (is_taking(uio->opcode)) {
         uring_buf_end_take(uio->buf);
     } else {
         uring_buf_end_add(uio->buf, 0);
@@ -346,23 +388,23 @@ static void finish_op(lua_State *L, uring_io_t *uio, int res)
 
     uio->ref = LUA_NOREF;
     uring_getenv(L, 1);
-    if (uio->has_buf) {
-        uio->has_buf = 0;
+    if (uio->has_mem) {
+        uio->has_mem = 0;
         lua_rawgeti(L, -1, ref);
         uring_getenv(L, -1);
-        if (uio->buf && res > 0 && !uio->taking) {
+        if (uio->buf && res > 0 && !is_taking(uio->opcode)) {
             uring_buf_end_add(uio->buf, (size_t)res);
             uio->buf = NULL;
         } else if (uio->buf) {
             release_buf(uio);
             if (res > 0) {
-                lua_rawgeti(L, -1, ENV_BUF);
+                lua_rawgeti(L, -1, ENV_MEM);
                 uring_buf_remove(L, lua_gettop(L), (size_t)res);
                 lua_pop(L, 1);
             }
         }
         lua_pushnil(L);
-        lua_rawseti(L, -2, ENV_BUF);
+        lua_rawseti(L, -2, ENV_MEM);
         lua_pop(L, 2);
     }
     luaL_unref(L, -1, ref);
@@ -598,8 +640,14 @@ int uring_io_consume_lua(lua_State *L)
     } else if (n) {
         const struct io_uring_cqe *cqe = ring_get_cqe(&ur->ring, 0);
         uring_io_t *uio                = get_uio(cqe);
-        nres                           = push_result(L, uio, cqe->res);
-        finish_op(L, uio, cqe->res);
+        int res                        = cqe->res;
+
+        if (res == -EISCONN && uio->opcode == IORING_OP_CONNECT) {
+            // the socket has already been connected
+            res = 0;
+        }
+        nres = push_result(L, uio, res);
+        finish_op(L, uio, res);
         ring_pop_cqe(&ur->ring);
     } else {
         lua_pushnil(L);
@@ -634,16 +682,17 @@ int uring_io_new_lua(lua_State *L)
 void uring_io_init(lua_State *L)
 {
     struct luaL_Reg method[] = {
-        {"cancel",      cancel_lua     },
-        {"discard",     discard_lua    },
-        {"is_pending",  is_pending_lua },
-        {"prep_accept", prep_accept_lua},
-        {"prep_read",   prep_read_lua  },
-        {"prep_recv",   prep_recv_lua  },
-        {"prep_send",   prep_send_lua  },
-        {"prep_write",  prep_write_lua },
-        {"udata",       udata_lua      },
-        {NULL,          NULL           }
+        {"cancel",       cancel_lua      },
+        {"discard",      discard_lua     },
+        {"is_pending",   is_pending_lua  },
+        {"prep_accept",  prep_accept_lua },
+        {"prep_connect", prep_connect_lua},
+        {"prep_read",    prep_read_lua   },
+        {"prep_recv",    prep_recv_lua   },
+        {"prep_send",    prep_send_lua   },
+        {"prep_write",   prep_write_lua  },
+        {"udata",        udata_lua       },
+        {NULL,           NULL            }
     };
 
     luaL_newmetatable(L, URING_IO_MT);
