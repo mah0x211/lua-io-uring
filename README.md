@@ -326,6 +326,40 @@ accept a connection. as with the `acceptfd` method of [lua-net](https://github.c
 
 **NOTE:** if the listening socket is in non-blocking mode, the operation may fail with the `EAGAIN` error when other processes accept connections from the same socket. call this method again in that case. on Linux 5.17 or earlier, it always fails with this error if there is no connection to accept, so use a socket in blocking mode. the operation waits for a connection without blocking the calling thread in either mode.
 
+### Stop accepting connections
+
+to replace a server process without losing connections, cancel the operations by the `uio:cancel()`, and consume all of them before closing the listening socket and the ring. a connection accepted before the cancellation is returned by the `ur:consume()` as usual.
+
+```lua
+for _, uio in ipairs(acceptors) do
+    local _, err = uio:cancel()
+    assert(not err, err)
+end
+
+local function is_accepting()
+    for _, uio in ipairs(acceptors) do
+        if uio:is_pending() then
+            return true
+        end
+    end
+    return false
+end
+
+while is_accepting() do
+    assert(ur:wait())
+    local uio, udata, n, err = ur:consume()
+    while uio do
+        -- handle the result as usual, but do not call the prep_accept again
+        handle(uio, udata, n, err)
+        uio, udata, n, err = ur:consume()
+    end
+end
+```
+
+**NOTE:** the `uio:discard()` and `ur:close()` close a connection that has been accepted but not yet returned by the `ur:consume()`, so the client loses the connection. they never close the listening socket.
+
+**NOTE:** closing the listening socket does not stop the pending operations. this process continues to accept connections until the operations are canceled, even if another process is listening on the same socket.
+
 
 ## ok, err = uio:prep_connect( fd, addr [, port] )
 
