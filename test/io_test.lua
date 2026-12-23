@@ -1072,6 +1072,7 @@ function testcase.transfer_with_unusable_io()
             'prep_recv',
             'prep_send',
             'prep_write',
+            'prep_close',
         }) do
             local ok, err = uio[method](uio, sock:fd(), buf)
             assert.is_false(ok)
@@ -1650,6 +1651,237 @@ function testcase.prep_openat_with_cancel_and_discard()
     assert(uio:prep_openat(path, 'w'))
     assert(ur:wait(0))
     assert.is_true(ur:close())
+    assert(os.remove(path))
+end
+
+-- open a file. it is not closed automatically.
+local function open_file(ur, path)
+    local uio = ur:new_io()
+    assert(uio:prep_openat(path))
+    return assert(consume(ur, uio))
+end
+
+-- wait until the file is closed by the discarded operations
+local function wait_closed(ur, path)
+    for _ = 1, 1000 do
+        assert.equal(ur:wait(0), 0)
+        if count_fds(path) == 0 then
+            return
+        end
+        assert.equal(ur:wait(0.001), 0)
+    end
+    error('the file is still open')
+end
+
+function testcase.prep_close()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+    local uio = ur:new_io('hello')
+
+    -- test that a connection is closed
+    local c = connect(port)
+    assert(uio:prep_accept(lfd))
+    local fd = assert(consume(ur, uio))
+    assert.is_true(uio:prep_close(fd))
+    assert.is_true(uio:is_pending())
+    assert.equal(#ur, 1)
+    assert.is_false(testsock.is_closed(c, 0))
+    assert.equal(ur:wait(1), 1)
+    local op, udata, n, err = ur:consume()
+    assert.rawequal(op, uio)
+    assert.equal(udata, 'hello')
+    assert.equal(n, 0)
+    assert.is_nil(err)
+    assert.is_false(uio:is_pending())
+    assert.is_true(testsock.is_closed(c, 1000))
+
+    -- test that a file is closed
+    local path = os.tmpname()
+    fd = open_file(ur, path)
+    assert.equal(count_fds(path), 1)
+    assert(uio:prep_close(fd))
+    assert.equal(consume(ur, uio), 0)
+    assert.equal(count_fds(path), 0)
+    assert(os.remove(path))
+
+    -- test that return an error if the file descriptor is not open. the ring
+    -- cannot be closed as well.
+    for _, v in ipairs({
+        fd,
+        -1,
+        ur:fd(),
+    }) do
+        assert(uio:prep_close(v))
+        n, err = consume(ur, uio)
+        assert.is_nil(n)
+        assert.equal(err.type, errno.EBADF)
+        assert.equal(err.op, 'close')
+    end
+
+    -- test that throws an error if the argument is invalid
+    err = assert.throws(uio.prep_close, uio)
+    assert.match(err, 'number expected')
+end
+
+function testcase.prep_close_with_cancel()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+
+    -- test that the file descriptor is still open only if the operation is
+    -- canceled. whether it is canceled depends on the file system.
+    for _ = 1, 100 do
+        local fd = open_file(ur, path)
+        local uio = ur:new_io()
+        assert(uio:prep_close(fd))
+        assert(uio:cancel())
+        local n, err = consume(ur, uio)
+        if n then
+            assert.equal(n, 0)
+            assert.equal(count_fds(path), 0)
+        else
+            assert.equal(err.type, errno.ECANCELED)
+            assert.equal(count_fds(path), 1)
+            assert(close(fd))
+        end
+    end
+    assert(os.remove(path))
+end
+
+function testcase.prep_close_with_discard()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+    local lfd, port = listen()
+
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        for _ = 1, 100 do
+            -- test that the file descriptor is closed without the result
+            local c = connect(port)
+            local uio = ur:new_io()
+            assert(uio:prep_accept(lfd))
+            local conn = assert(consume(ur, uio))
+            for _, fd in ipairs({
+                conn,
+                open_file(ur, path),
+            }) do
+                uio = ur:new_io()
+                assert(uio:prep_close(fd))
+                if submitted then
+                    assert(ur:wait(0))
+                end
+                assert.is_true(uio:discard())
+                assert.is_false(uio:is_pending())
+            end
+            assert.equal(#ur, 0)
+            wait_closed(ur, path)
+            assert.is_nil(ur:consume())
+            assert.is_true(testsock.is_closed(c, 1000))
+        end
+    end
+
+    -- test that another file opened with the same descriptor number is not
+    -- closed when the completed operation is discarded, or the ring is closed
+    for _, method in ipairs({
+        'discard',
+        'close',
+    }) do
+        local ur2 = assert(uring.new())
+        local uio = ur2:new_io()
+        local fd = open_file(ur, path)
+        assert(uio:prep_close(fd))
+        assert.equal(ur2:wait(1), 1)
+        local other = open_file(ur, path)
+        assert.equal(other, fd)
+        if method == 'discard' then
+            assert(uio:discard())
+            assert.equal(ur2:wait(0), 0)
+        else
+            assert.is_true(ur2:close())
+        end
+        assert.equal(count_fds(path), 1)
+        assert(close(other))
+    end
+
+    -- test that the file descriptor is closed even if the operation has been
+    -- canceled before it is discarded
+    for _ = 1, 100 do
+        local uio = ur:new_io()
+        assert(uio:prep_close(open_file(ur, path)))
+        assert(uio:cancel())
+        assert(uio:discard())
+        wait_closed(ur, path)
+    end
+    assert(os.remove(path))
+end
+
+function testcase.prep_close_and_close_ring()
+    local path = os.tmpname()
+
+    local function prep_all(ur)
+        -- completed, canceled, running and not submitted
+        for _, v in ipairs({
+            {wait = 1},
+            {wait = 0, method = 'cancel'},
+            {wait = 0, method = 'discard'},
+            {wait = 0},
+            {method = 'cancel'},
+            {method = 'discard'},
+            {},
+        }) do
+            local fd = open_file(assert(uring.new()), path)
+            local uio = ur:new_io()
+            assert(uio:prep_close(fd))
+            if v.wait then
+                assert(ur:wait(v.wait))
+            end
+            if v.method then
+                assert(uio[v.method](uio))
+            end
+        end
+        -- the file descriptors that have not been submitted are still open
+        assert.greater(count_fds(path), 2)
+    end
+
+    -- test that all file descriptors are closed when the ring is closed
+    for _ = 1, 20 do
+        local ur = assert(uring.new())
+        prep_all(ur)
+        assert.is_true(ur:close())
+        assert.equal(count_fds(path), 0)
+    end
+
+    -- test that all file descriptors are closed when the ring is collected
+    prep_all(assert(uring.new()))
+    for _ = 1, 3 do
+        collectgarbage('collect')
+    end
+    assert.equal(count_fds(path), 0)
+
+    -- test that all file descriptors are closed even if the kernel fails to
+    -- submit the operations
+    run_in_child(function()
+        local ur = assert(uring.new())
+        local uio = ur:new_io()
+        assert(uio:prep_close(open_file(ur, path)))
+        testsock.inject_error('submit', errno.ENOMEM.code)
+        ur:close()
+        assert.equal(count_fds(path), 0)
+    end)
+
+    -- test that the file descriptor remains open in a child process
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    assert(uio:prep_close(open_file(ur, path)))
+    run_in_child(function()
+        assert.is_true(ur:renew())
+        local _, err = consume(ur, uio)
+        assert.equal(err.type, errno.ECANCELED)
+        assert.equal(count_fds(path), 1)
+    end)
+    assert.equal(consume(ur, uio), 0)
+    assert.equal(count_fds(path), 0)
     assert(os.remove(path))
 end
 

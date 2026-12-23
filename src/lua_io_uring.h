@@ -254,6 +254,8 @@ struct uring_io_st {
     unsigned pos;
     // non-zero if the result of the operation is a new file descriptor
     int has_fd;
+    // file descriptor to be closed by the operation
+    int fd;
     // non-zero if the result must not be returned to the user. it is never
     // cleared.
     int discarded;
