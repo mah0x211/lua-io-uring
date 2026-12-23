@@ -44,6 +44,14 @@ static int push_error(lua_State *L, int err, const char *op)
 }
 
 /**
+ * @brief Return whether the operation takes data from the buffer.
+ */
+static int is_taking(uint8_t opcode)
+{
+    return opcode == IORING_OP_WRITE || opcode == IORING_OP_SEND;
+}
+
+/**
  * @brief Queue the operation described by the sqe.
  *
  * It keeps the uring.io at the index 1 and the buffer at the index buf_idx
@@ -78,7 +86,7 @@ static int submit_op(lua_State *L, uring_io_t *uio,
     if (buf_idx) {
         uio->buf     = lua_touserdata(L, buf_idx);
         uio->has_buf = 1;
-        uio->taking  = desc->opcode == IORING_OP_WRITE;
+        uio->taking  = is_taking(desc->opcode);
         if (uio->taking) {
             uio->buf->taking = 1;
         } else {
@@ -138,7 +146,7 @@ static int prep_accept_lua(lua_State *L)
  */
 static int prep_transfer(lua_State *L, uint8_t opcode, const char *op)
 {
-    int is_socket     = opcode == IORING_OP_RECV;
+    int is_socket     = opcode == IORING_OP_RECV || opcode == IORING_OP_SEND;
     uring_io_t *uio   = luaL_checkudata(L, 1, URING_IO_MT);
     int fd            = (int)luaL_checkinteger(L, 2);
     uring_buf_t *buf  = luaL_checkudata(L, 3, URING_BUF_MT);
@@ -152,13 +160,17 @@ static int prep_transfer(lua_State *L, uint8_t opcode, const char *op)
     } else if (count < 1) {
         // a result of 0 means the end of file, so 0 bytes cannot be requested
         return push_error(L, EINVAL, op);
-    } else if (is_socket && (opt & MSG_TRUNC)) {
+    } else if (opcode == IORING_OP_RECV && (opt & MSG_TRUNC)) {
         // the result may be greater than the number of bytes stored in the
         // buffer. a TCP socket even discards the data without storing it.
         return push_error(L, EOPNOTSUPP, op);
+    } else if (opcode == IORING_OP_SEND && (opt & MSG_ZEROCOPY)) {
+        // the kernel may refer to the memory of the buffer even after the
+        // operation is completed
+        return push_error(L, EOPNOTSUPP, op);
     }
-    err = (opcode == IORING_OP_WRITE) ? uring_buf_get_data(buf, &iov) :
-                                        uring_buf_get_space(buf, &iov);
+    err = is_taking(opcode) ? uring_buf_get_data(buf, &iov) :
+                              uring_buf_get_space(buf, &iov);
     if (err) {
         return push_error(L, err, op);
     }
@@ -167,6 +179,10 @@ static int prep_transfer(lua_State *L, uint8_t opcode, const char *op)
     }
     if ((size_t)count > iov.iov_len) {
         count = (lua_Integer)iov.iov_len;
+    }
+    if (opcode == IORING_OP_SEND) {
+        // older kernels such as Linux 5.11 raise SIGPIPE without this
+        opt |= MSG_NOSIGNAL;
     }
     return submit_op(L, uio,
                      &(struct io_uring_sqe){
@@ -188,6 +204,11 @@ static int prep_read_lua(lua_State *L)
 static int prep_recv_lua(lua_State *L)
 {
     return prep_transfer(L, IORING_OP_RECV, "recv");
+}
+
+static int prep_send_lua(lua_State *L)
+{
+    return prep_transfer(L, IORING_OP_SEND, "send");
 }
 
 static int prep_write_lua(lua_State *L)
@@ -619,6 +640,7 @@ void uring_io_init(lua_State *L)
         {"prep_accept", prep_accept_lua},
         {"prep_read",   prep_read_lua  },
         {"prep_recv",   prep_recv_lua  },
+        {"prep_send",   prep_send_lua  },
         {"prep_write",  prep_write_lua },
         {"udata",       udata_lua      },
         {NULL,          NULL           }
