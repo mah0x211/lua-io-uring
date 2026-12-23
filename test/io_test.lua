@@ -195,6 +195,321 @@ local function consume(ur, uio)
     return n, err
 end
 
+-- connect to the address, and return the result of the operation
+local function prep_connect(ur, fd, addr, port)
+    local uio = ur:new_io()
+    assert.is_true(uio:prep_connect(fd, addr, port))
+    assert.equal(ur:wait(10), 1)
+    local op, _, n, err = ur:consume()
+    assert.rawequal(op, uio)
+    assert.is_false(uio:is_pending())
+    return n, err
+end
+
+function testcase.prep_connect()
+    local ur = assert(uring.new())
+    local lfd, port = listen()
+
+    for _, v in ipairs({
+        {
+            family = 'inet',
+            addr = '127.0.0.1',
+        },
+        {
+            family = 'inet6',
+            addr = '::ffff:127.0.0.1',
+        },
+        {
+            family = 'inet6',
+            addr = '::ffff:127.0.0.1%lo',
+        },
+    }) do
+        for _, nonblock in ipairs({
+            false,
+            true,
+        }) do
+            local fd = add_fd(testsock.socket(v.family, nonblock))
+            local uio = ur:new_io()
+            assert.is_true(uio:prep_connect(fd, v.addr, port))
+            assert.is_true(uio:is_pending())
+            assert.equal(#ur, 1)
+
+            -- test that the address is kept until it is submitted
+            for i = 1, 1000 do
+                assert(uring.new_buf('address' .. i))
+            end
+            collectgarbage('collect')
+            collectgarbage('collect')
+            assert.equal(ur:wait(1), 1)
+            local op, _, n, err = ur:consume()
+            assert.rawequal(op, uio)
+            assert.equal(n, 0)
+            assert.is_nil(err)
+            assert(uio:prep_accept(lfd))
+            local conn = add_fd(assert(consume(ur, uio)))
+            testsock.send(fd, 'hello')
+            local buf = assert(uring.new_buf(8))
+            assert(uio:prep_recv(conn, buf))
+            assert.equal(consume(ur, uio), 5)
+            assert.equal(buf:read(), 'hello')
+
+            -- test that it succeeds if the socket is already connected
+            n, err = prep_connect(ur, fd, v.addr, port)
+            assert.equal(n, 0)
+            assert.is_nil(err)
+        end
+    end
+end
+
+function testcase.prep_connect_with_scope()
+    local ur = assert(uring.new())
+
+    -- test that the socket is bound to the interface of the scope
+    for _, addr in ipairs({
+        'fe80::1%lo',
+        'fe80::1%1',
+    }) do
+        local fd = add_fd(testsock.socket('inet6', true))
+        local uio = ur:new_io()
+        assert(uio:prep_connect(fd, addr, 1))
+        assert(ur:wait(0))
+        assert.equal(testsock.bound_device(fd), 'lo')
+        assert(uio:discard())
+    end
+end
+
+function testcase.prep_connect_unix()
+    local ur = assert(uring.new())
+    local dir = os.tmpname()
+    assert(os.remove(dir))
+
+    for _, name in ipairs({
+        dir,
+        -- the longest pathname
+        dir .. string.rep('x', 107 - #dir),
+        '\0' .. dir,
+        '\0' .. dir .. '\0foo',
+        -- the longest abstract name
+        '\0' .. dir .. string.rep('x', 107 - #dir),
+    }) do
+        local lfd = add_fd(testsock.listen_unix(name, 1))
+        local fd = add_fd(testsock.socket('unix'))
+        local n, err = prep_connect(ur, fd, name)
+        -- test that it succeeds if the socket is already connected
+        local again = prep_connect(ur, fd, name)
+        if name:sub(1, 1) ~= '\0' then
+            assert(os.remove(name))
+        end
+        assert.equal(again, 0)
+        assert.equal(n, 0)
+        assert.is_nil(err)
+        local uio = ur:new_io()
+        assert(uio:prep_accept(lfd))
+        add_fd(assert(consume(ur, uio)))
+    end
+end
+
+function testcase.prep_connect_with_error()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local lfd, port = listen()
+    local inet = add_fd(testsock.socket('inet'))
+    local inet6 = add_fd(testsock.socket('inet6'))
+    local unix = add_fd(testsock.socket('unix'))
+    local netlink = add_fd(testsock.socket('netlink'))
+    local f, fd = new_file('')
+
+    -- test that return an error without submitting the operation
+    for _, v in ipairs({
+        -- not a number
+        {inet, 'localhost', port, 'EINVAL'},
+        {inet, '127.1', port, 'EINVAL'},
+        {inet, '::1', port, 'EINVAL'},
+        {inet, '', port, 'EINVAL'},
+        {inet, '127.0.0.1\0', port, 'EINVAL'},
+        {inet6, '127.0.0.1', port, 'EINVAL'},
+        {inet6, '::1\0', port, 'EINVAL'},
+        {inet6, '%lo', port, 'EINVAL'},
+        {inet6, string.rep('0', 100) .. '::1%lo', port, 'EINVAL'},
+        -- port number
+        {inet, '127.0.0.1', nil, 'EINVAL'},
+        {inet, '127.0.0.1', -1, 'EINVAL'},
+        {inet, '127.0.0.1', 65536, 'EINVAL'},
+        {inet6, '::1', nil, 'EINVAL'},
+        {unix, '/tmp/foo', port, 'EINVAL'},
+        {unix, '/tmp/foo', -1, 'EINVAL'},
+        -- scope
+        {inet6, 'fe80::1%', port, 'EINVAL'},
+        {inet6, 'fe80::1%no-such-device', port, 'ENODEV'},
+        {inet6, 'fe80::1%1x', port, 'ENODEV'},
+        {inet6, 'fe80::1%4294967296', port, 'ENODEV'},
+        {inet6, 'fe80::1%99999999999999999999', port, 'ENODEV'},
+        -- unix domain socket
+        {unix, '', nil, 'EINVAL'},
+        {unix, '/tmp/foo\0bar', nil, 'EINVAL'},
+        {unix, string.rep('x', 108), nil, 'ENAMETOOLONG'},
+        {unix, '\0' .. string.rep('x', 108), nil, 'ENAMETOOLONG'},
+        -- file descriptor
+        {netlink, '127.0.0.1', port, 'EAFNOSUPPORT'},
+        {fd, '127.0.0.1', port, 'ENOTSOCK'},
+        {-1, '127.0.0.1', port, 'EBADF'},
+    }) do
+        local ok, err = uio:prep_connect(v[1], v[2], v[3])
+        assert.is_false(ok)
+        assert.equal(err.type, errno[v[4]])
+        assert.equal(err.op, 'connect')
+        assert.is_false(uio:is_pending())
+        assert.equal(#ur, 0)
+    end
+    f:close()
+
+    -- test that the error of the operation is returned by consume
+    for _, v in ipairs({
+        {inet, '127.0.0.1', 1, 'ECONNREFUSED'},
+        {unix, '/no/such/path', nil, 'ENOENT'},
+    }) do
+        local n, err = prep_connect(ur, v[1], v[2], v[3])
+        assert.is_nil(n)
+        assert.equal(err.type, errno[v[4]])
+        assert.equal(err.op, 'connect')
+    end
+
+    -- test that return an error if the uring.io is not usable
+    assert(uio:prep_accept(lfd))
+    local ok, err = uio:prep_connect(inet, '127.0.0.1', port)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINPROGRESS)
+    assert(uio:discard())
+    ok, err = uio:prep_connect(inet, '127.0.0.1', port)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINVAL)
+
+    -- test that throws an error if the arguments are invalid
+    err = assert.throws(uio.prep_connect, uio, inet)
+    assert.match(err, 'string expected')
+    err = assert.throws(uio.prep_connect, uio, inet, '127.0.0.1', 'http')
+    assert.match(err, 'number expected')
+end
+
+-- the kernel ignores connection requests while the backlog is full
+local function listen_with_full_backlog()
+    local fd, port = testsock.listen(true, 0)
+    add_fd(fd)
+    connect(port)
+    return fd, port
+end
+
+function testcase.prep_connect_with_cancel_and_discard()
+    local ur = assert(uring.new())
+    local _, port = listen_with_full_backlog()
+
+    -- test that the operation can be canceled
+    for _, nonblock in ipairs({
+        false,
+        true,
+    }) do
+        local fd = add_fd(testsock.socket('inet', nonblock))
+        local uio = ur:new_io()
+        assert(uio:prep_connect(fd, '127.0.0.1', port))
+        assert.equal(ur:wait(0.01), 0)
+        assert(uio:cancel())
+        local n, err = consume(ur, uio)
+        assert.is_nil(n)
+        assert.equal(err.type, errno.ECANCELED)
+        assert.equal(err.op, 'connect')
+    end
+
+    -- test that the operation can be discarded, whether or not it has been
+    -- submitted
+    for _, submitted in ipairs({
+        true,
+        false,
+    }) do
+        local fd = add_fd(testsock.socket('inet'))
+        local uio = ur:new_io()
+        assert(uio:prep_connect(fd, '127.0.0.1', port))
+        if submitted then
+            assert.equal(ur:wait(0), 0)
+        end
+        assert(uio:discard())
+        assert.equal(ur:wait(0), 0)
+        assert.is_nil(ur:consume())
+        assert.equal(#ur, 0)
+    end
+
+    -- test that the ring can be closed while connecting
+    local uio = ur:new_io()
+    assert(uio:prep_connect(add_fd(testsock.socket('inet')), '127.0.0.1', port))
+    assert.equal(ur:wait(0), 0)
+    assert.is_true(ur:close())
+end
+
+function testcase.prep_connect_waits_for_connection()
+    local ur = assert(uring.new())
+    local lfd, port = listen_with_full_backlog()
+
+    -- test that the operation is given up in a child process
+    local fd = add_fd(testsock.socket('inet', true))
+    local uio = ur:new_io()
+    assert(uio:prep_connect(fd, '127.0.0.1', port))
+    assert.equal(ur:wait(0.01), 0)
+    run_in_child(function()
+        assert.is_true(ur:renew())
+        local _, err = consume(ur, uio)
+        assert.equal(err.type, errno.ECANCELED)
+    end)
+
+    -- test that wait for the connection even if the socket is in non-blocking
+    -- mode
+    local aio = ur:new_io()
+    assert(aio:prep_accept(lfd))
+    assert.equal(ur:wait(1), 1)
+    local op, _, conn = ur:consume()
+    assert.rawequal(op, aio)
+    add_fd(assert(conn))
+    assert.equal(ur:wait(10), 1)
+    local n, err = consume(ur, uio)
+    assert.equal(n, 0)
+    assert.is_nil(err)
+end
+
+function testcase.prep_connect_unix_with_full_backlog()
+    local ur = assert(uring.new())
+    local name = '\0' .. os.tmpname()
+    assert(os.remove(name:sub(2)))
+    local lfd = add_fd(testsock.listen_unix(name, 0))
+    assert.equal(prep_connect(ur, add_fd(testsock.socket('unix')), name), 0)
+
+    -- test that do not wait if the socket is in non-blocking mode
+    local n, err = prep_connect(ur, add_fd(testsock.socket('unix', true)), name)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.EAGAIN)
+
+    -- test that wait if the socket is in blocking mode
+    local uio = ur:new_io()
+    local fd = add_fd(testsock.socket('unix'))
+    assert(uio:prep_connect(fd, name))
+    assert.equal(ur:wait(0.01), 0)
+    assert(uio:cancel())
+    n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.EINTR)
+    assert(uio:prep_connect(fd, name))
+    assert.equal(ur:wait(0.01), 0)
+    local aio = ur:new_io()
+    assert(aio:prep_accept(lfd))
+    while #ur > 0 do
+        assert(ur:wait(10))
+        local op, _, res, operr = ur:consume()
+        assert(res, operr)
+        if op == aio then
+            add_fd(res)
+        else
+            assert.equal(res, 0)
+        end
+    end
+end
+
 function testcase.prep_read()
     local ur = assert(uring.new())
     local f, fd = new_file('hello world')
