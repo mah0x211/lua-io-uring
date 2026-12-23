@@ -543,6 +543,266 @@ function testcase.buffer_is_referenced_while_in_use()
     end
 end
 
+function testcase.close_with_operations()
+    local lfd, port = listen()
+    local sock, peer = assert(socketpair())
+    local ur = assert(uring.new())
+    local uios = {}
+    local bufs = {}
+
+    local function prep_read(name)
+        bufs[name] = assert(uring.new_buf(8))
+        uios[name] = ur:new_io()
+        assert(uios[name]:prep_read(sock:fd(), bufs[name]))
+    end
+
+    -- completed
+    prep_read('completed')
+    assert(peer:write('hello'))
+    assert.equal(ur:wait(1), 1)
+    local conn = connect(port)
+    uios.accept = ur:new_io()
+    assert(uios.accept:prep_accept(lfd))
+    assert.equal(ur:wait(1), 2)
+    -- running
+    prep_read('running')
+    prep_read('canceled')
+    prep_read('discarded')
+    assert.equal(ur:wait(0), 2)
+    assert(uios.canceled:cancel())
+    assert(uios.discarded:discard())
+    -- not submitted
+    prep_read('queued')
+    prep_read('queued_and_discarded')
+    assert(uios.queued_and_discarded:discard())
+    assert.equal(#ur, 5)
+
+    -- test that discard all operations
+    assert.is_true(ur:close())
+    assert.equal(#ur, 0)
+    assert.is_nil(ur:consume())
+    for _, uio in pairs(uios) do
+        assert.is_false(uio:is_pending())
+    end
+    assert.is_true(testsock.is_closed(conn, 1000))
+
+    -- test that the buffers can be used again without the data that has been
+    -- read
+    local other = assert(uring.new())
+    for _, buf in pairs(bufs) do
+        assert.equal(#buf, 0)
+        assert.is_true(buf:clear())
+        assert.equal(buf:write('foo'), 3)
+        assert(peer:write('bar'))
+        local uio = other:new_io()
+        assert(uio:prep_read(sock:fd(), buf))
+        assert.equal(other:wait(1), 1)
+        assert.equal(consume(other, uio), 3)
+        assert.equal(buf:read(), 'foobar')
+    end
+end
+
+function testcase.close_in_child()
+    local lfd, port = listen()
+    local sock, peer = assert(socketpair())
+    local ur = assert(uring.new())
+    local buf = assert(uring.new_buf(8))
+    local uio = ur:new_io()
+    local queued = ur:new_io()
+
+    assert(uio:prep_read(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert(queued:prep_accept(lfd))
+
+    -- test that close only the ring of the child process, even if it has not
+    -- been able to renew the ring
+    for _, renew in ipairs({
+        false,
+        true,
+    }) do
+        run_in_child(function()
+            if renew then
+                local lim = assert(rlimit('nofile'))
+                assert(rlimit('nofile', 0))
+                local ok, err = ur:renew()
+                assert(rlimit('nofile', lim.cur))
+                assert.is_false(ok)
+                assert.equal(err.type, errno.EMFILE)
+                assert.equal(#ur, 2)
+                assert(uio:discard())
+            end
+            assert.is_true(ur:close())
+            assert.equal(ur:fd(), -1)
+            assert.equal(#ur, 0)
+            assert.is_nil(ur:consume())
+            assert.is_false(uio:is_pending())
+            assert.is_false(queued:is_pending())
+            assert.equal(buf:write('foo'), 3)
+        end)
+    end
+
+    -- test that the operations of the parent process are still running
+    assert.equal(#ur, 2)
+    assert(peer:write('hello'))
+    assert.equal(ur:wait(1), 1)
+    assert.equal(consume(ur, uio), 5)
+    assert.equal(buf:read(), 'hello')
+    connect(port)
+    assert.equal(ur:wait(1), 1)
+    add_fd(assert(consume(ur, queued)))
+end
+
+function testcase.close_with_errors()
+    run_in_child(function()
+        local sock, peer = assert(socketpair())
+        local ur = assert(uring.new())
+        local buf = assert(uring.new_buf(8))
+
+        assert(ur:new_io():prep_read(sock:fd(), buf))
+        assert.equal(ur:wait(0), 0)
+        local fd = ur:fd()
+        testsock.inject_error('submit', errno.EAGAIN.code)
+        testsock.inject_error('sync_cancel', errno.EINVAL.code)
+
+        -- test that the ring is not closed while the buffer is in use
+        local ok, err = ur:close()
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EAGAIN)
+        assert.equal(ur:fd(), fd)
+        local _, werr = buf:write('foo')
+        assert.equal(werr.type, errno.EINPROGRESS)
+
+        -- test that it can be called again
+        assert(peer:write('hello'))
+        assert.is_true(ur:close())
+        assert.equal(ur:fd(), -1)
+        assert.equal(#buf, 0)
+        assert.equal(buf:write('foo'), 3)
+    end)
+end
+
+function testcase.ring_closed_by_others()
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(8))
+    local weak = setmetatable({}, {
+        __mode = 'k',
+    })
+
+    do
+        local ur = assert(uring.new(1))
+        local uio = ur:new_io()
+        assert(uio:prep_read(sock:fd(), buf))
+        assert.equal(ur:wait(0), 0)
+        assert(ur:new_io():prep_accept(sock:fd()))
+        assert(close(ur:fd()))
+
+        -- test that return an error if the request cannot be queued, and the
+        -- operation is still pending
+        for _, method in ipairs({
+            'cancel',
+            'discard',
+        }) do
+            local ok, err = uio[method](uio)
+            assert.is_false(ok)
+            assert.equal(err.type, errno.EBADF)
+            assert.is_true(uio:is_pending())
+        end
+        assert.equal(#ur, 2)
+
+        -- test that close returns an error
+        local ok, err = ur:close()
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EBADF)
+    end
+    weak[buf] = true
+    buf = nil
+    for _ = 1, 3 do
+        collectgarbage('collect')
+    end
+
+    -- test that the buffer is never released, because it is unknown whether the
+    -- kernel has finished using it
+    assert.is_nil(buf)
+    assert.not_nil(next(weak))
+    assert(peer:write('hello'))
+end
+
+function testcase.uring_collected_with_errors()
+    local major = tonumber(io.lines('/proc/sys/kernel/osrelease')():match('^%d+'))
+
+    for _, v in ipairs({
+        -- the kernel cannot allocate memory for the cancel requests
+        {
+            errors = {
+                submit = errno.EAGAIN.code,
+            },
+            released = major >= 6,
+        },
+        -- the operations cannot be canceled at once before Linux 6.0
+        {
+            errors = {
+                sync_cancel = errno.EINVAL.code,
+            },
+            released = true,
+        },
+        -- there is no way to cancel the operations
+        {
+            errors = {
+                submit = errno.EAGAIN.code,
+                sync_cancel = errno.EINVAL.code,
+            },
+            released = false,
+        },
+    }) do
+        run_in_child(function()
+            local lfd, port = listen()
+            local sock, peer = assert(socketpair())
+            local weak = setmetatable({}, {
+                __mode = 'k',
+            })
+            local conns = {}
+
+            do
+                -- the submission queue has 4 entries
+                local ur = assert(uring.new(4))
+                for i = 1, 10 do
+                    local buf = assert(uring.new_buf(16))
+                    weak[buf] = true
+                    assert(ur:new_io():prep_read(sock:fd(), buf))
+                    assert(ur:new_io():prep_accept(lfd))
+                    if i <= 3 then
+                        conns[i] = connect(port)
+                    end
+                end
+                assert.greater(assert(ur:wait(1)), 0)
+                -- these are not submitted
+                assert(ur:new_io():prep_accept(lfd))
+                local uio = ur:new_io()
+                assert(uio:prep_read(sock:fd(), assert(uring.new_buf(16))))
+                assert(uio:discard())
+                for name, code in pairs(v.errors) do
+                    testsock.inject_error(name, code)
+                end
+            end
+            local t = nanotime()
+            for _ = 1, 3 do
+                collectgarbage('collect')
+            end
+            t = nanotime() - t
+
+            -- test that the buffers are released if the kernel has finished
+            -- using them, otherwise it gives up in a finite time
+            assert.equal(next(weak) == nil, v.released)
+            assert.less(t, v.released and 0.5 or 10)
+            for i = 1, #conns do
+                assert.is_true(testsock.is_closed(conns[i], 1000))
+            end
+            -- the reads must not be completed by closing the peer
+            assert(peer:fd())
+        end)
+    end
+end
+
 function testcase.cancel()
     local ur = assert(uring.new())
     local lfd, port = listen()

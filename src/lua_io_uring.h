@@ -51,6 +51,7 @@ typedef struct {
     unsigned *cq_head;
     unsigned *cq_tail;
     unsigned cq_entries;
+    unsigned *cq_lost;
     struct io_uring_cqe *cqes;
 } ring_t;
 
@@ -122,11 +123,30 @@ int ring_nullify(ring_t *r, unsigned pos, uint64_t user_data);
 int ring_cancel(ring_t *r, uint64_t user_data);
 
 /**
+ * @brief Cancel all submitted operations.
+ *
+ * Unlike ring_cancel(), it works even if the kernel cannot allocate memory for
+ * a request, and there is no completion of the request itself. It is available
+ * in Linux 6.0 or later.
+ *
+ * @return 0 on success. On failure, -1 with errno set.
+ */
+int ring_cancel_all(ring_t *r);
+
+/**
+ * @brief Get the nth entry from the oldest in the submission queue.
+ *
+ * @param[in] nth It must be less than the value of ring_count_queued().
+ */
+const struct io_uring_sqe *ring_get_queued_sqe(ring_t *r, unsigned nth);
+
+/**
  * @brief Submit the queued operations without waiting.
  *
- * Operations that cannot be submitted now stay in the queue.
+ * @return Number of the operations that could not be submitted now. They stay
+ *         in the queue.
  */
-void ring_submit(ring_t *r);
+unsigned ring_submit(ring_t *r);
 
 /**
  * @brief Submit the queued operations and wait for a completion.
@@ -140,6 +160,26 @@ void ring_submit(ring_t *r);
  *         in the queue. On failure, -1 with errno set.
  */
 int ring_wait(ring_t *r, double sec);
+
+/**
+ * @brief Wait for a completion without submitting the queued operations.
+ *
+ * It does not wait if there is a completion already.
+ *
+ * @param[in] sec Timeout in seconds.
+ * @return 0 on success. On failure, -1 with errno set.
+ */
+int ring_wait_only(ring_t *r, double sec);
+
+/**
+ * @brief Get the number of entries in the submission queue.
+ */
+unsigned ring_count_queued(ring_t *r);
+
+/**
+ * @brief Get the number of completions that the kernel has lost.
+ */
+unsigned ring_count_lost(ring_t *r);
 
 /**
  * @brief Get the number of completions in the completion queue.
@@ -184,15 +224,13 @@ typedef struct uring_io_st uring_io_t;
 
 typedef struct {
     ring_t ring;
-    // process that created the ring, or 0 if the instance has been finalized
+    // process that created the ring, or 0 if the ring has been closed
     pid_t pid;
     // number of operations not yet returned to the user
     int npending;
     // number of completions to be handled internally: those of the discarded
     // operations and of the cancel requests
     unsigned nhidden;
-    // non-zero if the kernel has lost some completions
-    int lost;
     // operations left in the ring of the parent process, and the number of
     // them that have not been discarded
     uring_io_t *orphans;
@@ -264,8 +302,18 @@ unsigned uring_count_results(lua_State *L, uring_t *ur);
  * @brief Discard all operations and wait until they are completed.
  *
  * The uring must be at the index 1.
+ *
+ * @return 0 if the kernel no longer uses the buffers. If it is unknown because
+ *         of an error, an error number.
  */
-void uring_discard_all(lua_State *L, uring_t *ur);
+int uring_discard_all(lua_State *L, uring_t *ur);
+
+/**
+ * @brief Release everything used by the operations that remain.
+ *
+ * It must be called after the ring is closed. The uring must be at the index 1.
+ */
+void uring_release_all(lua_State *L, uring_t *ur);
 
 /**
  * @brief Give up all operations without accessing the ring.
