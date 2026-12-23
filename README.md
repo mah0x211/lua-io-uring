@@ -270,7 +270,7 @@ write data in the buffer to the file descriptor. the written data is removed fro
 
 - `fd:integer`: file descriptor.
 - `buf:uring.buffer`: buffer to write from.
-- `count:integer`: maximum number of bytes to write. it must be greater than `0`. (default: contiguous data of the buffer)
+- `count:integer`: maximum number of bytes to write. it must be greater than `0`. (default: all data of the buffer)
 - `offset:integer`: same as `uio:prep_read()`.
 
 **NOTE:** a file opened with `O_DIRECT` is not supported, because the memory of the buffer is not aligned.
@@ -304,10 +304,10 @@ send data in the buffer to the socket. the sent data is removed from the buffer 
 
 - `fd:integer`: socket file descriptor.
 - `buf:uring.buffer`: buffer to send from.
-- `count:integer`: maximum number of bytes to send. it must be greater than `0`. (default: contiguous data of the buffer)
+- `count:integer`: maximum number of bytes to send. it must be greater than `0`. (default: all data of the buffer)
 - `flags:integer`: `MSG_*` flags. the `MSG_ZEROCOPY` is not supported, because the kernel may refer to the memory of the buffer even after the operation is completed. (default: `0`)
 
-**NOTE:** one operation sends only one contiguous region, so a message may be split into two or more datagrams on a datagram socket when the data wraps around, or when the buffer was created from two or more strings. store the whole message in an empty buffer, or create the buffer from one string.
+**NOTE:** on a datagram socket, one operation sends one datagram. a message is split into two or more datagrams only if the buffer was created from more than 1024 strings.
 
 **NOTE:** the operation may complete with less than the `count` even if the `MSG_WAITALL` flag is set, for example when it is canceled or on older kernels such as Linux 5.11.
 
@@ -474,7 +474,9 @@ a buffer has two sides, and each side can be used by one operation at a time. th
 | producer | `prep_read`, `prep_recv`, `buf:write` |
 | consumer | `prep_write`, `prep_send`, `buf:read` |
 
-the content of the buffer changes when the `ur:consume()` returns the operation. one operation transfers only one contiguous region, so it may transfer less than `#buf` or `buf:space()` when the data wraps around, or when the buffer was created from two or more strings. an empty buffer that is not in use is rewound to the beginning, and its whole capacity becomes contiguous.
+the content of the buffer changes when the `ur:consume()` returns the operation. one operation adds data only to one contiguous region, so it may add less than `buf:space()` when the space wraps around. an empty buffer that is not in use is rewound to the beginning, and its whole capacity becomes contiguous.
+
+on the other hand, one operation can take all data of the buffer at once even if it wraps around, or if the buffer was created from two or more strings. for example, a header and a body can be sent by one operation without concatenating them. if the buffer was created from more than 1024 strings, one operation takes only the first 1024 of the remaining strings.
 
 
 ## Metamethods of buffer instance

@@ -140,7 +140,8 @@ int ring_has_required_ops(ring_t *r)
     static const uint8_t ops[] = {
         IORING_OP_ACCEPT,  IORING_OP_ASYNC_CANCEL, IORING_OP_CLOSE,
         IORING_OP_CONNECT, IORING_OP_OPENAT,       IORING_OP_READ,
-        IORING_OP_RECV,    IORING_OP_SEND,         IORING_OP_WRITE,
+        IORING_OP_RECV,    IORING_OP_SEND,         IORING_OP_SENDMSG,
+        IORING_OP_WRITE,   IORING_OP_WRITEV,
     };
     // the kernel accepts up to 256 entries because an opcode is 8 bits
     enum {

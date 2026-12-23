@@ -101,6 +101,39 @@ int uring_buf_get_data(uring_buf_t *buf, struct iovec *data)
     return 0;
 }
 
+int uring_buf_get_regions(uring_buf_t *buf, size_t count, struct iovec *iov,
+                          int max)
+{
+    struct iovec ring[2]    = {{0}};
+    const struct iovec *src = ring;
+    int n                   = 0;
+
+    if (count > get_length(buf)) {
+        count = get_length(buf);
+    }
+    if (buf->readonly) {
+        src = &buf->u.strs.iov[buf->u.strs.cur];
+    } else {
+        // the data that does not fit at the end of the memory continues from
+        // the beginning of it
+        ring[0].iov_base = zring_data(&buf->u.ring.rb, &ring[0].iov_len);
+        ring[1].iov_base = buf->u.ring.rb.mem;
+        ring[1].iov_len  = get_length(buf) - ring[0].iov_len;
+    }
+
+    for (; count && n < max; n++) {
+        size_t len = src[n].iov_len < count ? src[n].iov_len : count;
+        if (iov) {
+            iov[n] = (struct iovec){
+                .iov_base = src[n].iov_base,
+                .iov_len  = len,
+            };
+        }
+        count -= len;
+    }
+    return n;
+}
+
 void uring_buf_end_take(uring_buf_t *buf)
 {
     buf->taking = 0;

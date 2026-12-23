@@ -1005,15 +1005,29 @@ function testcase.prep_write_with_wrapped_buffer()
     local uio = ur:new_io()
     local buf = assert(uring.new_buf(8))
 
-    -- test that only the contiguous data is written
+    -- test that all data is written by one operation
     assert.equal(buf:write('ABCDEF'), 6)
     assert.equal(buf:read(4), 'ABCD')
     assert.equal(buf:write('012345'), 6)
     assert(uio:prep_write(fd, buf))
-    assert.equal(consume(ur, uio), 4)
-    assert(uio:prep_write(fd, buf))
-    assert.equal(consume(ur, uio), 4)
+    assert.equal(consume(ur, uio), 8)
+    assert.equal(#buf, 0)
     assert.equal(read_all(f), 'EF012345')
+
+    -- test that write up to the count, even if it is in the wrapped data
+    assert.equal(buf:write('ABCDEF'), 6)
+    assert.equal(buf:read(4), 'ABCD')
+    assert.equal(buf:write('012345'), 6)
+    for _, count in ipairs({
+        1,
+        4,
+        3,
+    }) do
+        assert(uio:prep_write(fd, buf, count, 0))
+        assert.equal(consume(ur, uio), count)
+    end
+    assert.equal(#buf, 0)
+    assert.equal(read_all(f), '345' .. '2' .. '2345')
 
     -- test that the whole capacity is used after the buffer becomes empty
     assert.equal(buf:write('abc'), 3)
@@ -1031,21 +1045,23 @@ function testcase.prep_write_with_strings()
     local uio = ur:new_io()
     local buf = assert(uring.new_buf('hello', '', ' ', 'world'))
 
-    -- test that each string is written by one operation
+    -- test that two or more strings are written by one operation
     for _, v in ipairs({
         {
             count = 2,
             n = 2,
         },
         {
+            count = 3,
+            n = 3,
+        },
+        {
+            count = 3,
             n = 3,
         },
         {
             count = 10,
-            n = 1,
-        },
-        {
-            n = 5,
+            n = 3,
         },
     }) do
         assert(uio:prep_write(fd, buf, v.count))
@@ -1158,7 +1174,7 @@ function testcase.prep_write_references_strings()
     local f, fd = new_file('')
     local buf = new_large_buf()
     assert.greater(count_memory() - base, size / 1024 / 2)
-    assert(uio:prep_write(fd, buf))
+    assert(uio:prep_write(fd, buf, size))
     assert.equal(consume(ur, uio), size)
     assert.less(count_memory() - base, size / 1024 / 2)
     assert.equal(buf:read(), 'x')
@@ -1980,7 +1996,7 @@ function testcase.prep_send_datagram()
     add_fd(fd)
     add_fd(peer)
 
-    -- test that one operation sends one contiguous region as a datagram
+    -- test that all data is sent as a datagram
     local wrapped = assert(uring.new_buf(8))
     assert.equal(wrapped:write('ABCDEF'), 6)
     assert.equal(wrapped:read(4), 'ABCD')
@@ -1988,13 +2004,11 @@ function testcase.prep_send_datagram()
     for _, v in ipairs({
         {
             buf = wrapped,
-            'EF01',
-            '2345',
+            'EF012345',
         },
         {
             buf = assert(uring.new_buf('foo', '', 'barbaz')),
-            'foo',
-            'barbaz',
+            'foobarbaz',
         },
     }) do
         local rbuf = assert(uring.new_buf(16))
@@ -2006,6 +2020,117 @@ function testcase.prep_send_datagram()
             assert.equal(rbuf:read(), msg)
         end
         assert.equal(#v.buf, 0)
+    end
+end
+
+function testcase.transfer_multiple_regions()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+
+    for _, method in ipairs({
+        'prep_write',
+        'prep_send',
+    }) do
+        local sock, peer = assert(socketpair())
+
+        -- test that the list of the regions is kept until it is submitted, even
+        -- if the buffer is referenced only by the operation
+        assert(uio[method](uio, sock:fd(), assert(
+                               uring.new_buf('foo', 'bar', 'baz'))))
+        collectgarbage('collect')
+        collectgarbage('collect')
+        -- overwrite the memory that has been released
+        local bufs = {}
+        for i = 1, 1000 do
+            bufs[i] = assert(uring.new_buf(i % 200 + 1))
+            bufs[i]:write(string.rep('x', 200))
+        end
+        assert.equal(consume(ur, uio), 9)
+        assert.equal(peer:read(), 'foobarbaz')
+
+        -- test that up to 1024 strings are transferred by one operation
+        local strs = {}
+        for i = 1, 1500 do
+            strs[i] = tostring(i % 10)
+        end
+        local data = table.concat(strs)
+        local buf = assert(uring.new_buf((unpack or table.unpack)(strs)))
+        assert(uio[method](uio, sock:fd(), buf))
+        assert.equal(consume(ur, uio), 1024)
+        assert.equal(#buf, 476)
+        assert(uio[method](uio, sock:fd(), buf))
+        assert.equal(consume(ur, uio), 476)
+        assert.equal(#buf, 0)
+        assert.equal(read_after(peer, 0, 1500), data)
+
+        -- test that the data remains after the operation is canceled
+        local nfill = fill(ur, sock)
+        buf = assert(uring.new_buf('foo', 'bar', 'baz'))
+        assert(uio[method](uio, sock:fd(), buf, 7))
+        assert.equal(ur:wait(0), 0)
+        local ok, err = buf:read()
+        assert.is_nil(ok)
+        assert.equal(err.type, errno.EINPROGRESS)
+        assert(uio:cancel())
+        local n
+        n, err = consume(ur, uio)
+        assert.is_nil(n)
+        assert.equal(err.type, errno.ECANCELED)
+        assert.equal(err.op, method:match('_(.*)$'))
+        assert.equal(#buf, 9)
+        assert(uio[method](uio, sock:fd(), buf, 7))
+        assert.equal(ur:wait(0), 0)
+        assert.equal(read_after(peer, nfill, 7), 'foobarb')
+        assert.equal(consume(ur, uio), 7)
+        assert.equal(buf:read(), 'az')
+
+        -- test that only the transferred data is removed
+        strs = {}
+        for i = 1, 16 do
+            strs[i] = string.rep(tostring(i % 10), 100000)
+        end
+        data = table.concat(strs)
+        buf = assert(uring.new_buf((unpack or table.unpack)(strs)))
+        local ntotal = 0
+        local str = ''
+        local nop = 0
+        while #buf > 0 do
+            assert(uio[method](uio, sock:fd(), buf))
+            n, err = consume(ur, uio)
+            ntotal = ntotal + assert(n, err)
+            assert.equal(#buf, #data - ntotal)
+            str = str .. read_after(peer, 0, n)
+            nop = nop + 1
+        end
+        assert.greater(nop, 1)
+        assert.is_true(str == data)
+
+        -- test that the operation can be discarded, whether or not it has been
+        -- submitted
+        fill(ur, sock)
+        buf = assert(uring.new_buf('foo', 'bar'))
+        for _, submitted in ipairs({
+            true,
+            false,
+        }) do
+            local dio = ur:new_io()
+            assert(dio[method](dio, sock:fd(), buf))
+            if submitted then
+                assert.equal(ur:wait(0), 0)
+            end
+            assert(dio:discard())
+            assert.equal(ur:wait(0), 0)
+            assert.equal(#ur, 0)
+            assert.equal(buf:space(), 0)
+            assert(uio[method](uio, sock:fd(), buf))
+            assert(uio:cancel())
+            n, err = consume(ur, uio)
+            assert.is_nil(n)
+            assert.equal(err.type, errno.ECANCELED)
+        end
+        assert.equal(buf:read(), 'foobar')
+        sock:close()
+        peer:close()
     end
 end
 
