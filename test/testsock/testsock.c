@@ -247,5 +247,7 @@ LUALIB_API int luaopen_testsock(lua_State *L)
     lua_setfield(L, -2, "MSG_TRUNC");
     lua_pushinteger(L, MSG_WAITALL);
     lua_setfield(L, -2, "MSG_WAITALL");
+    lua_pushinteger(L, MSG_ZEROCOPY);
+    lua_setfield(L, -2, "MSG_ZEROCOPY");
     return 1;
 }

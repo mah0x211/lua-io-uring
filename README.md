@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()`, `uio:prep_read()`, `uio:prep_write()` and `uio:prep_recv()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()`, `uio:prep_read()`, `uio:prep_write()`, `uio:prep_recv()` and `uio:prep_send()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -300,14 +300,18 @@ receive data from the socket into the buffer. it waits for data even if the sock
 
 ## ok, err = uio:prep_send( fd, buf [, count [, flags]] )
 
-send data in the buffer to the socket. it never raises `SIGPIPE`.
+send data in the buffer to the socket. the sent data is removed from the buffer on completion, so if some data remains, just call this method again. it never raises `SIGPIPE`, and waits for space even if the socket is in non-blocking mode, unless the `MSG_DONTWAIT` flag is set.
 
 **Parameters**
 
 - `fd:integer`: socket file descriptor.
 - `buf:uring.buffer`: buffer to send from.
-- `count:integer`: maximum number of bytes to send. (default: contiguous data of the buffer)
-- `flags:integer`: `MSG_*` flags. (default: `0`)
+- `count:integer`: maximum number of bytes to send. it must be greater than `0`. (default: contiguous data of the buffer)
+- `flags:integer`: `MSG_*` flags. the `MSG_ZEROCOPY` is not supported, because the kernel may refer to the memory of the buffer even after the operation is completed. (default: `0`)
+
+**NOTE:** one operation sends only one contiguous region, so a message may be split into two or more datagrams on a datagram socket when the data wraps around, or when the buffer was created from two or more strings. store the whole message in an empty buffer, or create the buffer from one string.
+
+**NOTE:** the operation may complete with less than the `count` even if the `MSG_WAITALL` flag is set, for example when it is canceled or on older kernels such as Linux 5.11.
 
 
 ## ok, err = uio:prep_accept( fd )
