@@ -153,6 +153,48 @@ function testcase.fd()
     assert.equal(math.floor(tonumber(flags, 8) / tonumber('2000000', 8)) % 2, 1)
 end
 
+function testcase.close()
+    collectgarbage('collect')
+    local nfd = count_fds()
+    local nmap = count_mappings()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+
+    -- test that release the descriptor and mappings
+    assert.is_true(ur:close())
+    assert.equal(count_fds(), nfd)
+    assert.equal(count_mappings(), nmap)
+    assert.equal(ur:fd(), -1)
+    assert.equal(#ur, 0)
+
+    -- test that do nothing if it is already closed
+    assert.is_true(ur:close())
+
+    -- test that the ring cannot be used
+    for _, fn in ipairs({
+        function()
+            return ur:wait()
+        end,
+        function()
+            return ur:renew()
+        end,
+        function()
+            return uio:prep_accept(0)
+        end,
+        function()
+            return ur:new_io():prep_read(0, assert(uring.new_buf(1)))
+        end,
+    }) do
+        local ok, err = fn()
+        assert(not ok)
+        assert.equal(err.type, errno.EBADF)
+    end
+    assert.is_nil(ur:consume())
+    assert.is_false(uio:is_pending())
+    assert.is_false(uio:cancel())
+    assert.is_true(uio:discard())
+end
+
 function testcase.release_resources()
     collectgarbage('collect')
     local nfd = count_fds()

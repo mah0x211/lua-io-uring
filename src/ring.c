@@ -119,6 +119,7 @@ const char *ring_open(ring_t *r, unsigned entries)
     r->cq_head    = (unsigned *)(ptr + p.cq_off.head);
     r->cq_tail    = (unsigned *)(ptr + p.cq_off.tail);
     r->cq_entries = p.cq_entries;
+    r->cq_lost    = (unsigned *)(ptr + p.cq_off.overflow);
     r->cqes       = (struct io_uring_cqe *)(ptr + p.cq_off.cqes);
     // entries are always used in order, so this array never changes
     for (unsigned i = 0; i < p.sq_entries; i++) {
@@ -168,7 +169,7 @@ int ring_has_required_ops(ring_t *r)
 
 // The head and the tail of a queue increase monotonically and wrap around as
 // unsigned integers, so the difference is always the number of entries.
-static unsigned count_queued(ring_t *r)
+unsigned ring_count_queued(ring_t *r)
 {
     return *r->sq_tail - __atomic_load_n(r->sq_head, __ATOMIC_ACQUIRE);
 }
@@ -180,12 +181,12 @@ struct io_uring_sqe *ring_get_sqe(ring_t *r)
         return NULL;
     }
 
-    unsigned n = count_queued(r);
+    unsigned n = ring_count_queued(r);
     if (n == r->sq_entries) {
         int rc = sys_io_uring_enter(r->fd, n, 0, 0, NULL, 0);
         if (rc == -1) {
             return NULL;
-        } else if (count_queued(r) == r->sq_entries) {
+        } else if (ring_count_queued(r) == r->sq_entries) {
             errno = EAGAIN;
             return NULL;
         }
@@ -240,20 +241,48 @@ int ring_cancel(ring_t *r, uint64_t user_data)
     return 0;
 }
 
-void ring_submit(ring_t *r)
+int ring_cancel_all(ring_t *r)
 {
-    unsigned n = count_queued(r);
+    // these are not defined in the headers before Linux 6.0
+    enum {
+        REGISTER_SYNC_CANCEL = 24,
+        CANCEL_ANY           = 1U << 2,
+    };
+    struct {
+        uint64_t addr;
+        int32_t fd;
+        uint32_t flags;
+        struct __kernel_timespec timeout;
+        uint64_t pad[4];
+    } arg = {
+        .flags   = CANCEL_ANY,
+        // no timeout
+        .timeout = {.tv_sec = -1, .tv_nsec = -1},
+    };
+    return (sys_io_uring_register(r->fd, REGISTER_SYNC_CANCEL, &arg, 1) == -1) ?
+               -1 :
+               0;
+}
+
+const struct io_uring_sqe *ring_get_queued_sqe(ring_t *r, unsigned nth)
+{
+    unsigned head = *r->sq_tail - ring_count_queued(r);
+    return &r->sqes[(head + nth) & (r->sq_entries - 1)];
+}
+
+unsigned ring_submit(ring_t *r)
+{
+    unsigned n = ring_count_queued(r);
     if (n) {
         sys_io_uring_enter(r->fd, n, 0, 0, NULL, 0);
     }
+    return ring_count_queued(r);
 }
 
-int ring_wait(ring_t *r, double sec)
+static int submit_and_wait(ring_t *r, unsigned nsubmit, double sec)
 {
     struct __kernel_timespec ts       = {0};
     struct io_uring_getevents_arg arg = {0};
-    unsigned nqueued                  = count_queued(r);
-    int rc                            = 0;
 
     if (sec >= 0) {
         // avoid an overflow in the conversion
@@ -267,12 +296,29 @@ int ring_wait(ring_t *r, double sec)
 
     // this also moves the completions that did not fit in the completion queue
     // into it
-    rc = sys_io_uring_enter(r->fd, nqueued, (sec == 0) ? 0 : 1,
-                            IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
-                            sizeof(arg));
+    return sys_io_uring_enter(r->fd, nsubmit, (sec == 0) ? 0 : 1,
+                              IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
+                              &arg, sizeof(arg));
+}
+
+int ring_wait(ring_t *r, double sec)
+{
+    unsigned nqueued = ring_count_queued(r);
+    int rc           = submit_and_wait(r, nqueued, sec);
+
     // if any operation has been submitted, the kernel returns the number of
     // them even if the timeout expired or a signal interrupted the wait
     return (rc == -1) ? -1 : ((unsigned)rc == nqueued);
+}
+
+int ring_wait_only(ring_t *r, double sec)
+{
+    return submit_and_wait(r, 0, sec);
+}
+
+unsigned ring_count_lost(ring_t *r)
+{
+    return __atomic_load_n(r->cq_lost, __ATOMIC_ACQUIRE);
 }
 
 unsigned ring_count(ring_t *r)

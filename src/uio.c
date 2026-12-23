@@ -401,29 +401,83 @@ static int discard_pending(lua_State *L, uring_t *ur)
     return rc;
 }
 
-void uring_discard_all(lua_State *L, uring_t *ur)
+/**
+ * @brief Discard the operations that have not been submitted.
+ */
+static void discard_queued(uring_t *ur)
 {
-    lua_settop(L, 1);
-    for (;;) {
-        int rc = 0;
+    unsigned n = ring_count_queued(&ur->ring);
 
-        while (ring_count(&ur->ring)) {
-            drop_result(L, ur);
-        }
-        // if the submission queue is full, it takes several rounds
-        rc = discard_pending(L, ur);
-        if (!ur->npending && !ur->nhidden) {
-            return;
-        }
+    for (unsigned i = 0; i < n; i++) {
+        const struct io_uring_sqe *sqe = ring_get_queued_sqe(&ur->ring, i);
+        uring_io_t *uio = (uring_io_t *)(uintptr_t)sqe->user_data;
 
-        // do not wait if it may never end
-        rc = ring_wait(&ur->ring, (rc == -1 || ur->lost) ? 0 : -1);
-        if (ring_count(&ur->ring)) {
-            continue;
-        } else if (ur->lost || (rc == -1 && errno != EINTR)) {
-            return;
+        // the user_data of the cancel requests is 0
+        if (uio && !uio->discarded) {
+            // this only replaces the entry, so it never fails
+            discard_op(uio);
         }
     }
+}
+
+/**
+ * @return 0 on success. If some operations cannot be canceled now, -1.
+ */
+static int cancel_all(lua_State *L, uring_t *ur)
+{
+    if (!discard_pending(L, ur) && !ring_submit(&ur->ring)) {
+        return 0;
+    }
+    // the kernel cannot allocate memory for the requests. this does not need
+    // it, but takes much longer if there are a lot of operations.
+    return ring_cancel_all(&ur->ring);
+}
+
+int uring_discard_all(lua_State *L, uring_t *ur)
+{
+    // the kernel fails to submit a request if it cannot allocate memory. give
+    // up if this continues for about a second.
+    enum {
+        MAX_RETRY = 100
+    };
+    ring_t *r = &ur->ring;
+
+    lua_settop(L, 1);
+    // do this first, because the others may submit the queued operations
+    discard_queued(ur);
+    for (int nretry = 0; nretry < MAX_RETRY;) {
+        int rc = 0;
+
+        while (ring_count(r)) {
+            drop_result(L, ur);
+        }
+        // the kernel does not know the entries that remain in the queue, and
+        // never returns the lost completions
+        if ((unsigned)ur->npending + ur->nhidden <=
+            ring_count_queued(r) + ring_count_lost(r)) {
+            return 0;
+        }
+
+        rc     = cancel_all(L, ur);
+        nretry = (rc == -1) ? nretry + 1 : 0;
+        if (ring_wait_only(r, (rc == -1) ? 0.01 : 0.1) == -1 &&
+            errno != ETIME && errno != EINTR && errno != EBADR) {
+            return errno;
+        }
+    }
+    // the kernel returns this error if it cannot allocate memory for a request
+    return EAGAIN;
+}
+
+void uring_release_all(lua_State *L, uring_t *ur)
+{
+    uring_orphan_all(L, ur);
+    while (ur->orphans) {
+        pop_orphan(L, ur);
+    }
+    ur->npending = 0;
+    ur->nhidden  = 0;
+    ur->norphan  = 0;
 }
 
 /**
