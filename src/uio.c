@@ -151,6 +151,24 @@ static int prep_accept_lua(lua_State *L)
         "accept", 0);
 }
 
+static int prep_close_lua(lua_State *L)
+{
+    uring_io_t *uio = luaL_checkudata(L, 1, URING_IO_MT);
+    int fd          = (int)luaL_checkinteger(L, 2);
+    int err         = check_usable(uio);
+
+    if (err) {
+        return push_error(L, err, "close");
+    }
+    uio->fd = fd;
+    return submit_op(L, uio,
+                     &(struct io_uring_sqe){
+                         .opcode = IORING_OP_CLOSE,
+                         .fd     = fd,
+                     },
+                     "close", 0);
+}
+
 static int prep_connect_lua(lua_State *L)
 {
     uring_io_t *uio  = luaL_checkudata(L, 1, URING_IO_MT);
@@ -378,7 +396,9 @@ static int discard_op(uring_io_t *uio)
         return 0;
     }
 
-    if (ring_nullify(&ur->ring, uio->pos, (uintptr_t)uio)) {
+    if (uio->opcode == IORING_OP_CLOSE) {
+        // let it run, otherwise the file descriptor would never be closed
+    } else if (ring_nullify(&ur->ring, uio->pos, (uintptr_t)uio)) {
         uio->has_fd = 0;
         if (uio->buf) {
             // the kernel never uses the buffer
@@ -524,6 +544,9 @@ static void drop_result(lua_State *L, uring_t *ur)
     if (uio) {
         if (uio->has_fd && cqe->res >= 0) {
             close(cqe->res);
+        } else if (uio->opcode == IORING_OP_CLOSE && cqe->res == -ECANCELED) {
+            // the file descriptor is still open
+            close(uio->fd);
         }
         finish_op(L, uio, 0);
     }
@@ -620,6 +643,11 @@ static void discard_queued(uring_t *ur)
         if (uio && !uio->discarded) {
             // this only replaces the entry, so it never fails
             discard_op(uio);
+        }
+        if (uio && uio->opcode == IORING_OP_CLOSE &&
+            ring_nullify(&ur->ring, uio->pos, (uintptr_t)uio)) {
+            // the queue may not be submitted any more
+            close(uio->fd);
         }
     }
 }
@@ -776,6 +804,7 @@ void uring_io_init(lua_State *L)
         {"discard",      discard_lua     },
         {"is_pending",   is_pending_lua  },
         {"prep_accept",  prep_accept_lua },
+        {"prep_close",   prep_close_lua  },
         {"prep_connect", prep_connect_lua},
         {"prep_openat",  prep_openat_lua },
         {"prep_read",    prep_read_lua   },

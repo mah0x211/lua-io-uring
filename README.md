@@ -5,8 +5,6 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `uio:prep_close()` is not implemented yet, and its description is a draft specification.**
-
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
 
@@ -207,7 +205,7 @@ if this method fails, the instance has no ring until this method succeeds. in th
 
 **NOTE:** the ring is shared with the parent process until this method is called. in the child process, call this method before any other method, otherwise the operations of the parent process may be broken.
 
-**NOTE:** if an accepted connection had not been returned by the `ur:consume()` when the process was forked, its file descriptor remains open in the child process as well. consume all completed operations before forking the process.
+**NOTE:** if an accepted connection had not been returned by the `ur:consume()` when the process was forked, its file descriptor remains open in the child process as well. consume all completed operations before forking the process. a file descriptor passed to the `uio:prep_close()` also remains open in the child process unless it has been closed before forking.
 
 **Returns**
 
@@ -217,7 +215,7 @@ if this method fails, the instance has no ring until this method succeeds. in th
 
 ## ok, err = ur:close()
 
-discard all operations as with the `uio:discard()`, wait until the kernel has finished them, and close the ring. completed operations that have not been returned by the `ur:consume()` are discarded as well. to receive the results, call the `uio:cancel()` and consume all operations before calling this method.
+discard all operations as with the `uio:discard()`, wait until the kernel has finished them, and close the ring. completed operations that have not been returned by the `ur:consume()` are discarded as well. to receive the results, call the `uio:cancel()` and consume all operations before calling this method. the file descriptors passed to the `uio:prep_close()` are always closed.
 
 the buffers can be used again after this method returns `true`. the `ur:wait()`, `ur:renew()` and `prep_*` methods return the `EBADF` error, the `ur:consume()` returns `nil`, and the `ur:fd()` returns `-1`. it does nothing if the ring is already closed.
 
@@ -398,11 +396,17 @@ open the file. the close-on-exec flag is set on the new file descriptor.
 
 ## ok, err = uio:prep_close( fd )
 
-close the file descriptor.
+close the file descriptor. to close it without waiting for the result, call the `uio:discard()` after this method.
 
 **Parameters**
 
 - `fd:integer`: file descriptor.
+
+**NOTE:** do not use or close the file descriptor after calling this method, because another file may be opened with the same descriptor number.
+
+**NOTE:** the file descriptor is still open only if the operation failed with the `ECANCELED` error. as with `close(2)`, it is no longer open after any other error, so do not close it again.
+
+**NOTE:** the kernel keeps the file open until the other operations using it are finished. for example, a connection is not closed while an operation is waiting for data from it.
 
 
 ## ok = uio:is_pending()
@@ -443,9 +447,9 @@ request cancellation of the pending operation. as with the `prep_*` methods, the
 
 ## ok, err = uio:discard()
 
-abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. data that has been read is not added to the buffer, and data that has been written is not removed from it. the `prep_close` is not canceled so that the file descriptor does not leak.
+abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. data that has been read is not added to the buffer, and data that has been written is not removed from it. the `prep_close` is not canceled, and the file descriptor is closed.
 
-unlike the `uio:cancel()`, the file descriptor used by the operation can be closed immediately after this method returns `true`. an operation that has not been submitted yet is never executed.
+unlike the `uio:cancel()`, the file descriptor used by the operation can be closed immediately after this method returns `true`. an operation that has not been submitted yet is never executed. neither of these applies to the `prep_close`.
 
 **NOTE:** the kernel keeps the file open until the operation is finished, even if the file descriptor has been closed. for example, a listening socket continues to accept connections until the request is submitted by the `ur:wait()`.
 
