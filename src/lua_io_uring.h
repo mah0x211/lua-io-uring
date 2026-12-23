@@ -158,6 +158,28 @@ const struct io_uring_cqe *ring_get_cqe(ring_t *r, unsigned nth);
  */
 void ring_pop_cqe(ring_t *r);
 
+typedef struct {
+    // non-zero if this refers to strings. nothing can be added to it.
+    int readonly;
+    // non-zero while an operation is adding data to it
+    int adding;
+    union {
+        // if the readonly is 0
+        struct {
+            zring_t rb;
+            char mem[];
+        } ring;
+        // otherwise, the remaining data starts at the iov[cur]. it can be
+        // passed to a system call as it is.
+        struct {
+            int cur;
+            int niov;
+            size_t len;
+            struct iovec iov[];
+        } strs;
+    } u;
+} uring_buf_t;
+
 typedef struct uring_io_st uring_io_t;
 
 typedef struct {
@@ -192,29 +214,14 @@ struct uring_io_st {
     // non-zero if the result must not be returned to the user. it is never
     // cleared.
     int discarded;
+    // buffer in use by the operation, or NULL
+    uring_buf_t *buf;
+    // non-zero if the table of this refers to the buffer. it is released later
+    // than the buf if the operation is discarded before it is submitted.
+    int has_buf;
     // name of the last operation, used for error objects
     const char *op;
 };
-
-typedef struct {
-    // non-zero if this refers to strings. nothing can be added to it.
-    int readonly;
-    union {
-        // if the readonly is 0
-        struct {
-            zring_t rb;
-            char mem[];
-        } ring;
-        // otherwise, the remaining data starts at the iov[cur]. it can be
-        // passed to a system call as it is.
-        struct {
-            int cur;
-            int niov;
-            size_t len;
-            struct iovec iov[];
-        } strs;
-    } u;
-} uring_buf_t;
 
 // Each userdata has its own table to hold references. Unlike the registry, it
 // lets the garbage collector release an instance even if it and its operations
@@ -276,5 +283,19 @@ void uring_buf_init(lua_State *L);
  * @brief uring.new_buf( size ) or uring.new_buf( str [, ...] )
  */
 int uring_buf_new_lua(lua_State *L);
+
+/**
+ * @brief Get the contiguous space of the buffer.
+ *
+ * @return 0 on success, otherwise an error number.
+ */
+int uring_buf_get_space(uring_buf_t *buf, struct iovec *space);
+
+/**
+ * @brief Finish the operation that was adding data to the buffer.
+ *
+ * @param[in] n Number of bytes added to the space.
+ */
+void uring_buf_end_add(uring_buf_t *buf, size_t n);
 
 #endif

@@ -30,12 +30,14 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 // lualib
 #include <lauxlib.h>
+#include <lualib.h>
 
 static int fail(lua_State *L, int fd, const char *op)
 {
@@ -101,6 +103,16 @@ static int is_closed_lua(lua_State *L)
     return 1;
 }
 
+// fd = fileno( file )
+static int fileno_lua(lua_State *L)
+{
+    // the first member of the file object is a pointer to the FILE in all
+    // versions of Lua
+    FILE **fp = luaL_checkudata(L, 1, LUA_FILEHANDLE);
+    lua_pushinteger(L, fileno(*fp));
+    return 1;
+}
+
 // cloexec, nonblock = getflags( fd )
 static int getflags_lua(lua_State *L)
 {
@@ -142,6 +154,7 @@ LUALIB_API int luaopen_testsock(lua_State *L)
     struct luaL_Reg func[] = {
         {"alarm",     alarm_lua    },
         {"connect",   connect_lua  },
+        {"fileno",    fileno_lua   },
         {"getflags",  getflags_lua },
         {"is_closed", is_closed_lua},
         {"listen",    listen_lua   },
