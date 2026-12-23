@@ -24,6 +24,7 @@
 // system
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdint.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@
 // indexes in the table of the uring.io
 #define ENV_URING 1
 #define ENV_UDATA 2
+#define ENV_BUF   3
 
 static int push_error(lua_State *L, int err, const char *op)
 {
@@ -44,11 +46,14 @@ static int push_error(lua_State *L, int err, const char *op)
 /**
  * @brief Queue the operation described by the sqe.
  *
- * It keeps the uring.io at the index 1 referenced until the operation is
- * consumed.
+ * It keeps the uring.io at the index 1 and the buffer at the index buf_idx
+ * referenced until the operation is consumed.
+ *
+ * @param[in] buf_idx Index of the buffer to add data, or 0.
  */
 static int submit_op(lua_State *L, uring_io_t *uio,
-                     const struct io_uring_sqe *desc, const char *op)
+                     const struct io_uring_sqe *desc, const char *op,
+                     int buf_idx)
 {
     struct io_uring_sqe *sqe = ring_get_sqe(&uio->ur->ring);
 
@@ -60,12 +65,21 @@ static int submit_op(lua_State *L, uring_io_t *uio,
 
     // this may throw an error, so do it before queueing the operation
     uring_getenv(L, 1);
+    if (buf_idx) {
+        lua_pushvalue(L, buf_idx);
+        lua_rawseti(L, -2, ENV_BUF);
+    }
     lua_rawgeti(L, -1, ENV_URING);
     uring_getenv(L, -1);
     lua_pushvalue(L, 1);
     uio->ref    = luaL_ref(L, -2);
     uio->op     = op;
     uio->has_fd = desc->opcode == IORING_OP_ACCEPT;
+    if (buf_idx) {
+        uio->buf         = lua_touserdata(L, buf_idx);
+        uio->buf->adding = 1;
+        uio->has_buf     = 1;
+    }
 
     uio->pos = ring_push_sqe(&uio->ur->ring);
     uio->ur->npending++;
@@ -108,7 +122,41 @@ static int prep_accept_lua(lua_State *L)
             .accept_flags =
                 SOCK_CLOEXEC | ((flg & O_NONBLOCK) ? SOCK_NONBLOCK : 0),
         },
-        "accept");
+        "accept", 0);
+}
+
+static int prep_read_lua(lua_State *L)
+{
+    uring_io_t *uio    = luaL_checkudata(L, 1, URING_IO_MT);
+    int fd             = (int)luaL_checkinteger(L, 2);
+    uring_buf_t *buf   = luaL_checkudata(L, 3, URING_BUF_MT);
+    lua_Integer count  = luaL_optinteger(L, 4, INT_MAX);
+    lua_Integer offset = luaL_optinteger(L, 5, -1);
+    int err            = check_usable(uio);
+    struct iovec space = {0};
+
+    if (!err) {
+        // a result of 0 means the end of file, so 0 bytes cannot be requested
+        err = (count < 1) ? EINVAL : uring_buf_get_space(buf, &space);
+    }
+    if (err) {
+        return push_error(L, err, "read");
+    }
+    if (count > INT_MAX) {
+        count = INT_MAX;
+    }
+    if ((size_t)count > space.iov_len) {
+        count = (lua_Integer)space.iov_len;
+    }
+    return submit_op(L, uio,
+                     &(struct io_uring_sqe){
+                         .opcode = IORING_OP_READ,
+                         .fd     = fd,
+                         .addr   = (uintptr_t)space.iov_base,
+                         .len    = (unsigned)count,
+                         .off    = (uint64_t)offset,
+                     },
+                     "read", 3);
 }
 
 static int is_pending(uring_io_t *uio)
@@ -134,6 +182,11 @@ static int discard_op(uring_io_t *uio)
 
     if (ring_nullify(&ur->ring, uio->pos, (uintptr_t)uio)) {
         uio->has_fd = 0;
+        if (uio->buf) {
+            // the kernel never uses the buffer
+            uring_buf_end_add(uio->buf, 0);
+            uio->buf = NULL;
+        }
     } else if (ring_cancel(&ur->ring, (uintptr_t)uio) == -1) {
         return -1;
     } else {
@@ -212,14 +265,30 @@ static int is_hidden(const struct io_uring_cqe *cqe)
 }
 
 /**
- * @brief Release the reference to the uring.io. This never throws an error.
+ * @brief Release everything used by the operation, and the reference to the
+ *        uring.io. This never throws an error.
+ *
+ * @param[in] res Result of the operation. If it is a number of bytes, they are
+ *                added to the buffer.
  */
-static void release_uio(lua_State *L, uring_io_t *uio)
+static void finish_op(lua_State *L, uring_io_t *uio, int res)
 {
     int ref = uio->ref;
 
     uio->ref = LUA_NOREF;
     uring_getenv(L, 1);
+    if (uio->buf) {
+        uring_buf_end_add(uio->buf, (res > 0) ? (size_t)res : 0);
+        uio->buf = NULL;
+    }
+    if (uio->has_buf) {
+        uio->has_buf = 0;
+        lua_rawgeti(L, -1, ref);
+        uring_getenv(L, -1);
+        lua_pushnil(L);
+        lua_rawseti(L, -2, ENV_BUF);
+        lua_pop(L, 2);
+    }
     luaL_unref(L, -1, ref);
     lua_pop(L, 1);
 }
@@ -231,7 +300,7 @@ static void pop_orphan(lua_State *L, uring_t *ur)
     ur->orphans = uio->next;
     uio->next   = NULL;
     uio->orphan = 0;
-    release_uio(L, uio);
+    finish_op(L, uio, 0);
 }
 
 /**
@@ -252,7 +321,7 @@ static void drop_result(lua_State *L, uring_t *ur)
         if (uio->has_fd && cqe->res >= 0) {
             close(cqe->res);
         }
-        release_uio(L, uio);
+        finish_op(L, uio, 0);
     }
     ring_pop_cqe(&ur->ring);
 }
@@ -400,7 +469,7 @@ int uring_io_consume_lua(lua_State *L)
         const struct io_uring_cqe *cqe = ring_get_cqe(&ur->ring, 0);
         uring_io_t *uio                = get_uio(cqe);
         nres                           = push_result(L, uio, cqe->res);
-        release_uio(L, uio);
+        finish_op(L, uio, cqe->res);
         ring_pop_cqe(&ur->ring);
     } else {
         lua_pushnil(L);
@@ -421,7 +490,7 @@ int uring_io_new_lua(lua_State *L)
         .ur  = ur,
         .ref = LUA_NOREF,
     };
-    lua_createtable(L, 2, 0);
+    lua_createtable(L, 3, 0);
     lua_pushvalue(L, 1);
     lua_rawseti(L, -2, ENV_URING);
     lua_pushvalue(L, 2);
@@ -439,6 +508,7 @@ void uring_io_init(lua_State *L)
         {"discard",     discard_lua    },
         {"is_pending",  is_pending_lua },
         {"prep_accept", prep_accept_lua},
+        {"prep_read",   prep_read_lua  },
         {"udata",       udata_lua      },
         {NULL,          NULL           }
     };
