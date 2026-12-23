@@ -753,6 +753,7 @@ function testcase.transfer_with_unusable_io()
         for _, method in ipairs({
             'prep_read',
             'prep_recv',
+            'prep_send',
             'prep_write',
         }) do
             local ok, err = uio[method](uio, sock:fd(), buf)
@@ -1042,6 +1043,216 @@ function testcase.prep_write_with_renew()
     assert.equal(read_after(peer, nfill, 3), 'foo')
     assert.equal(consume(ur, uio), 3)
     assert.equal(#buf, 0)
+end
+
+function testcase.prep_send()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+
+    for _, nonblock in ipairs({
+        false,
+        true,
+    }) do
+        local sock, peer = assert(socketpair(nonblock))
+        local buf = assert(uring.new_buf(16))
+
+        -- test that the data is removed when the operation is consumed
+        assert.equal(buf:write('hello'), 5)
+        assert.is_true(uio:prep_send(sock:fd(), buf))
+        assert.is_true(uio:is_pending())
+        assert.equal(ur:wait(1), 1)
+        assert.equal(#buf, 5)
+        local op, _, n, err = ur:consume()
+        assert.rawequal(op, uio)
+        assert.equal(n, 5)
+        assert.is_nil(err)
+        assert.equal(#buf, 0)
+        assert.equal(peer:read(), 'hello')
+
+        -- test that send up to the count, and the rest of the data remains
+        assert.equal(buf:write('foobar'), 6)
+        assert(uio:prep_send(sock:fd(), buf, 2))
+        assert.equal(consume(ur, uio), 2)
+        assert.equal(#buf, 4)
+        assert(uio:prep_send(sock:fd(), buf, 2 ^ 31))
+        assert.equal(consume(ur, uio), 4)
+        assert.equal(read_after(peer, 0, 6), 'foobar')
+
+        -- test that wait for space even if the socket is in non-blocking mode
+        fill(ur, sock)
+        assert.equal(buf:write('bar'), 3)
+        assert(uio:prep_send(sock:fd(), buf))
+        assert.equal(ur:wait(0.01), 0)
+
+        -- test that the data remains after the operation is canceled
+        assert(uio:cancel())
+        n, err = consume(ur, uio)
+        assert.is_nil(n)
+        assert.equal(err.type, errno.ECANCELED)
+        assert.equal(err.op, 'send')
+        assert.equal(buf:read(), 'bar')
+        sock:close()
+        peer:close()
+    end
+end
+
+function testcase.prep_send_with_flags()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(8))
+    assert.equal(buf:write('foo'), 3)
+
+    -- test that return an error if the flag is not supported
+    local ok, err = uio:prep_send(sock:fd(), buf, nil, testsock.MSG_ZEROCOPY +
+                                      testsock.MSG_DONTWAIT)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EOPNOTSUPP)
+    assert.equal(#ur, 0)
+
+    -- test that do not wait for space
+    local nfill = fill(ur, sock)
+    assert(uio:prep_send(sock:fd(), buf, nil, testsock.MSG_DONTWAIT))
+    local n
+    n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.EAGAIN)
+    assert.equal(#buf, 3)
+
+    -- test that only the data already sent is removed even if canceled
+    assert.equal(read_after(peer, nfill, 0), '')
+    local size = nfill * 4
+    local str = assert(uring.new_buf(string.rep('x', size)))
+    assert(uio:prep_send(sock:fd(), str, nil, testsock.MSG_WAITALL))
+    if ur:wait(0.01) == 0 then
+        assert(uio:cancel())
+    end
+    n = assert(consume(ur, uio))
+    assert.greater(n, 0)
+    assert.less(n, size)
+    assert.equal(#str, size - n)
+end
+
+function testcase.prep_send_datagram()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local fd, peer = testsock.dgram()
+    add_fd(fd)
+    add_fd(peer)
+
+    -- test that one operation sends one contiguous region as a datagram
+    local wrapped = assert(uring.new_buf(8))
+    assert.equal(wrapped:write('ABCDEF'), 6)
+    assert.equal(wrapped:read(4), 'ABCD')
+    assert.equal(wrapped:write('012345'), 6)
+    for _, v in ipairs({
+        {
+            buf = wrapped,
+            'EF01',
+            '2345',
+        },
+        {
+            buf = assert(uring.new_buf('foo', '', 'barbaz')),
+            'foo',
+            'barbaz',
+        },
+    }) do
+        local rbuf = assert(uring.new_buf(16))
+        for _, msg in ipairs(v) do
+            assert(uio:prep_send(fd, v.buf))
+            assert.equal(consume(ur, uio), #msg)
+            assert(uio:prep_recv(peer, rbuf))
+            assert.equal(consume(ur, uio), #msg)
+            assert.equal(rbuf:read(), msg)
+        end
+        assert.equal(#v.buf, 0)
+    end
+end
+
+function testcase.prep_send_with_error()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(8))
+    local f, fd = new_file('')
+
+    -- test that return an error if the operation is not acceptable
+    local ok, err = uio:prep_send(sock:fd(), buf)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.ENODATA)
+    assert.equal(buf:write('foo'), 3)
+    ok, err = uio:prep_send(sock:fd(), buf, 0)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINVAL)
+    assert.equal(#ur, 0)
+
+    -- test that the data remains if the operation failed
+    assert(uio:prep_send(fd, buf))
+    local n
+    n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.ENOTSOCK)
+    f:close()
+
+    -- test that SIGPIPE, which terminates the process, is not raised
+    peer:close()
+    run_in_child(function()
+        assert.is_true(ur:renew())
+        assert(uio:prep_send(sock:fd(), buf))
+        n, err = consume(ur, uio)
+        assert.is_nil(n)
+        assert.equal(err.type, errno.EPIPE)
+        assert.equal(buf:read(), 'foo')
+    end)
+end
+
+function testcase.prep_send_with_buffer_in_use()
+    local ur = assert(uring.new())
+    local sock, peer = assert(socketpair())
+    local uio = ur:new_io()
+    local rio = ur:new_io()
+    local buf = assert(uring.new_buf(8))
+    local nfill = fill(ur, sock)
+    assert.equal(buf:write('foobar'), 6)
+    assert(uio:prep_send(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+
+    -- test that nothing can be taken by others
+    for _, method in ipairs({
+        'prep_send',
+        'prep_write',
+    }) do
+        local ok, err = rio[method](rio, sock:fd(), buf)
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EINPROGRESS)
+    end
+    local str, err = buf:read()
+    assert.is_nil(str)
+    assert.equal(err.type, errno.EINPROGRESS)
+
+    -- test that data can be received while the data is being sent
+    assert(peer:write('A'))
+    assert(rio:prep_recv(sock:fd(), buf))
+    assert.equal(consume(ur, rio), 1)
+    assert.equal(read_after(peer, nfill, 6), 'foobar')
+    assert.equal(consume(ur, uio), 6)
+    assert.equal(buf:read(), 'A')
+
+    -- test that the data sent by the discarded operation is not removed
+    assert.equal(buf:write('baz'), 3)
+    assert(uio:prep_send(sock:fd(), buf))
+    assert.equal(ur:wait(1), 1)
+    assert(uio:discard())
+    assert.equal(ur:wait(0), 0)
+    assert.equal(peer:read(), 'baz')
+    assert.equal(#buf, 3)
+
+    -- test that the buffer is available after the ring is closed
+    fill(ur, sock)
+    assert(ur:new_io():prep_send(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert.is_true(ur:close())
+    assert.equal(buf:read(), 'baz')
 end
 
 function testcase.copy_through_single_buffer()
