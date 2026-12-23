@@ -1,0 +1,7 @@
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        # do not fail for a small decrease, which occurs just by adding code
+        threshold: 1%
