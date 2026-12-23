@@ -130,21 +130,32 @@ static int prep_accept_lua(lua_State *L)
         "accept", 0);
 }
 
-static int prep_rw(lua_State *L, uint8_t opcode, const char *op)
+/**
+ * @brief Prepare an operation that transfers data between the fd and a buffer.
+ *
+ * The arguments are uio, fd, buf [, count [, opt]], and the opt is the offset
+ * of the file or the flags for the socket.
+ */
+static int prep_transfer(lua_State *L, uint8_t opcode, const char *op)
 {
-    uring_io_t *uio    = luaL_checkudata(L, 1, URING_IO_MT);
-    int fd             = (int)luaL_checkinteger(L, 2);
-    uring_buf_t *buf   = luaL_checkudata(L, 3, URING_BUF_MT);
-    lua_Integer count  = luaL_optinteger(L, 4, INT_MAX);
-    lua_Integer offset = luaL_optinteger(L, 5, -1);
-    int err            = check_usable(uio);
-    struct iovec iov   = {0};
+    int is_socket     = opcode == IORING_OP_RECV;
+    uring_io_t *uio   = luaL_checkudata(L, 1, URING_IO_MT);
+    int fd            = (int)luaL_checkinteger(L, 2);
+    uring_buf_t *buf  = luaL_checkudata(L, 3, URING_BUF_MT);
+    lua_Integer count = luaL_optinteger(L, 4, INT_MAX);
+    lua_Integer opt   = luaL_optinteger(L, 5, is_socket ? 0 : -1);
+    int err           = check_usable(uio);
+    struct iovec iov  = {0};
 
     if (err) {
         return push_error(L, err, op);
     } else if (count < 1) {
         // a result of 0 means the end of file, so 0 bytes cannot be requested
         return push_error(L, EINVAL, op);
+    } else if (is_socket && (opt & MSG_TRUNC)) {
+        // the result may be greater than the number of bytes stored in the
+        // buffer. a TCP socket even discards the data without storing it.
+        return push_error(L, EOPNOTSUPP, op);
     }
     err = (opcode == IORING_OP_WRITE) ? uring_buf_get_data(buf, &iov) :
                                         uring_buf_get_space(buf, &iov);
@@ -159,23 +170,29 @@ static int prep_rw(lua_State *L, uint8_t opcode, const char *op)
     }
     return submit_op(L, uio,
                      &(struct io_uring_sqe){
-                         .opcode = opcode,
-                         .fd     = fd,
-                         .addr   = (uintptr_t)iov.iov_base,
-                         .len    = (unsigned)count,
-                         .off    = (uint64_t)offset,
+                         .opcode    = opcode,
+                         .fd        = fd,
+                         .addr      = (uintptr_t)iov.iov_base,
+                         .len       = (unsigned)count,
+                         .off       = is_socket ? 0 : (uint64_t)opt,
+                         .msg_flags = is_socket ? (uint32_t)opt : 0,
                      },
                      op, 3);
 }
 
 static int prep_read_lua(lua_State *L)
 {
-    return prep_rw(L, IORING_OP_READ, "read");
+    return prep_transfer(L, IORING_OP_READ, "read");
+}
+
+static int prep_recv_lua(lua_State *L)
+{
+    return prep_transfer(L, IORING_OP_RECV, "recv");
 }
 
 static int prep_write_lua(lua_State *L)
 {
-    return prep_rw(L, IORING_OP_WRITE, "write");
+    return prep_transfer(L, IORING_OP_WRITE, "write");
 }
 
 static int is_pending(uring_io_t *uio)
@@ -601,6 +618,7 @@ void uring_io_init(lua_State *L)
         {"is_pending",  is_pending_lua },
         {"prep_accept", prep_accept_lua},
         {"prep_read",   prep_read_lua  },
+        {"prep_recv",   prep_recv_lua  },
         {"prep_write",  prep_write_lua },
         {"udata",       udata_lua      },
         {NULL,          NULL           }

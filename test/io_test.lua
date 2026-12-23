@@ -468,6 +468,180 @@ function testcase.prep_read_with_renew()
     assert.equal(buf:read(), 'foohello')
 end
 
+function testcase.prep_recv()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local buf = assert(uring.new_buf(8))
+
+    -- test that wait for data even if the socket is in non-blocking mode
+    for _, nonblock in ipairs({
+        false,
+        true,
+    }) do
+        local sock, peer = assert(socketpair(nonblock))
+        assert.is_true(uio:prep_recv(sock:fd(), buf))
+        assert.is_true(uio:is_pending())
+        assert.equal(ur:wait(0.01), 0)
+        assert(peer:write('hello'))
+        assert.equal(ur:wait(1), 1)
+
+        -- test that the data is added when the operation is consumed
+        assert.equal(#buf, 0)
+        local op, _, n, err = ur:consume()
+        assert.rawequal(op, uio)
+        assert.equal(n, 5)
+        assert.is_nil(err)
+        assert.equal(buf:read(), 'hello')
+
+        -- test that receive up to the count
+        assert(peer:write('foobar'))
+        assert(uio:prep_recv(sock:fd(), buf, 2))
+        assert.equal(consume(ur, uio), 2)
+        assert(uio:prep_recv(sock:fd(), buf, 2 ^ 31))
+        assert.equal(consume(ur, uio), 4)
+        assert.equal(buf:read(), 'foobar')
+
+        -- test that return 0 if the peer has closed the connection
+        assert(uio:prep_recv(sock:fd(), buf))
+        peer:close()
+        n, err = consume(ur, uio)
+        assert.equal(n, 0)
+        assert.is_nil(err)
+        assert.equal(#buf, 0)
+        sock:close()
+    end
+end
+
+function testcase.prep_recv_with_flags()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(8))
+
+    -- test that do not wait for data
+    assert(uio:prep_recv(sock:fd(), buf, nil, testsock.MSG_DONTWAIT))
+    local n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.EAGAIN)
+    assert.equal(err.op, 'recv')
+
+    -- test that the data remains in the socket
+    assert(peer:write('foo'))
+    assert(uio:prep_recv(sock:fd(), buf, 2, testsock.MSG_PEEK))
+    assert.equal(consume(ur, uio), 2)
+    assert(uio:prep_recv(sock:fd(), buf))
+    assert.equal(consume(ur, uio), 3)
+    assert.equal(buf:read(), 'fofoo')
+
+    -- test that the data already received is returned even if canceled
+    assert(peer:write('bar'))
+    assert(uio:prep_recv(sock:fd(), buf, 8, testsock.MSG_WAITALL))
+    if ur:wait(0.01) == 0 then
+        assert(uio:cancel())
+    end
+    assert.equal(consume(ur, uio), 3)
+    assert.equal(buf:read(), 'bar')
+
+    -- test that return an error if the flag is not supported
+    local ok
+    ok, err = uio:prep_recv(sock:fd(), buf, nil,
+                            testsock.MSG_TRUNC + testsock.MSG_PEEK)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EOPNOTSUPP)
+    assert.equal(#ur, 0)
+    assert.equal(buf:write('x'), 1)
+end
+
+function testcase.prep_recv_datagram()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local fd, peer = testsock.dgram()
+    add_fd(fd)
+    add_fd(peer)
+    local buf = assert(uring.new_buf(8))
+
+    -- test that one datagram is received by one operation
+    testsock.send(peer, 'foo')
+    testsock.send(peer, '')
+    testsock.send(peer, '0123456789')
+    testsock.send(peer, 'bar')
+    for _, v in ipairs({
+        'foo',
+        '',
+        -- truncated
+        '01234567',
+        'bar',
+    }) do
+        assert(uio:prep_recv(fd, buf))
+        assert.equal(consume(ur, uio), #v)
+        assert.equal(buf:read() or '', v)
+    end
+end
+
+function testcase.prep_recv_with_error()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(1))
+    local f, fd = new_file('hello')
+
+    -- test that the error of the operation is returned by consume, and the
+    -- buffer is available again
+    assert(uio:prep_recv(fd, buf))
+    local n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.ENOTSOCK)
+    f:close()
+
+    -- test that return an error if the operation is not acceptable
+    local ok
+    ok, err = uio:prep_recv(sock:fd(), buf, 0)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINVAL)
+    ok, err = uio:prep_recv(sock:fd(), assert(uring.new_buf('foo')))
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EPERM)
+    assert(uio:prep_recv(sock:fd(), buf))
+    ok, err = ur:new_io():prep_recv(sock:fd(), buf)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINPROGRESS)
+    assert(peer:write('x'))
+    assert.equal(consume(ur, uio), 1)
+    ok, err = uio:prep_recv(sock:fd(), buf)
+    assert.is_false(ok)
+    assert.equal(err.type, errno.ENOBUFS)
+    assert.equal(#ur, 0)
+end
+
+function testcase.prep_recv_with_cancel_and_discard()
+    local ur = assert(uring.new())
+    local sock, peer = assert(socketpair())
+    local buf = assert(uring.new_buf(8))
+
+    -- test that the buffer is available after the canceled operation is consumed
+    local uio = ur:new_io()
+    assert(uio:prep_recv(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert(uio:cancel())
+    local n, err = consume(ur, uio)
+    assert.is_nil(n)
+    assert.equal(err.type, errno.ECANCELED)
+
+    -- test that the received data is not added if the operation is discarded
+    assert(uio:prep_recv(sock:fd(), buf))
+    assert(peer:write('hello'))
+    assert.equal(ur:wait(1), 1)
+    assert(uio:discard())
+    assert.equal(ur:wait(0), 0)
+    assert.equal(#buf, 0)
+
+    -- test that the buffer is available after the ring is closed
+    assert(ur:new_io():prep_recv(sock:fd(), buf))
+    assert.equal(ur:wait(0), 0)
+    assert.is_true(ur:close())
+    assert.equal(buf:write('foo'), 3)
+end
+
 local function read_all(f)
     assert(f:seek('set', 0))
     return f:read('*a')
@@ -568,7 +742,7 @@ function testcase.prep_write_with_strings()
     f:close()
 end
 
-function testcase.prep_read_and_write_with_unusable_io()
+function testcase.transfer_with_unusable_io()
     local ur = assert(uring.new())
     local sock = assert(socketpair())
     local uio = ur:new_io()
@@ -578,6 +752,7 @@ function testcase.prep_read_and_write_with_unusable_io()
     local function check(code)
         for _, method in ipairs({
             'prep_read',
+            'prep_recv',
             'prep_write',
         }) do
             local ok, err = uio[method](uio, sock:fd(), buf)

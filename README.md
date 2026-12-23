@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()`, `uio:prep_read()` and `uio:prep_write()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()`, `uio:prep_read()`, `uio:prep_write()` and `uio:prep_recv()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -190,7 +190,7 @@ take one completed operation. the `uio` can be used for the next operation after
 - `uio:uring.io?`: `uring.io` instance, or `nil` if there is no completed operation.
 - `udata:any`: value associated with the `uio`.
 - `n:integer?`: result of the operation as follows, or `nil` if the operation failed.
-    - `prep_read`, `prep_recv`: number of bytes added to the buffer. `0` means the end of file, or that the peer has closed the connection.
+    - `prep_read`, `prep_recv`: number of bytes added to the buffer. `0` means the end of file, that the peer has closed the connection, or that an empty datagram was received.
     - `prep_write`, `prep_send`: number of bytes removed from the buffer. it may be less than requested.
     - `prep_accept`, `prep_openat`: new file descriptor.
     - `prep_connect`, `prep_close`: `0`.
@@ -244,6 +244,7 @@ the instance, its buffer and other arguments are kept referenced until the opera
     - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
     - `ENOBUFS`: there is no space in the buffer to read into.
     - `ENODATA`: there is no data in the buffer to write.
+    - `EOPNOTSUPP`: the `flags` contain a flag that is not supported.
     - `EPERM`: the buffer to read into was created from strings.
 
 
@@ -283,16 +284,18 @@ write data in the buffer to the file descriptor. the written data is removed fro
 
 ## ok, err = uio:prep_recv( fd, buf [, count [, flags]] )
 
-receive data from the socket into the buffer.
+receive data from the socket into the buffer. it waits for data even if the socket is in non-blocking mode, unless the `MSG_DONTWAIT` flag is set.
 
 **Parameters**
 
 - `fd:integer`: socket file descriptor.
 - `buf:uring.buffer`: buffer to receive into.
-- `count:integer`: maximum number of bytes to receive. (default: contiguous space of the buffer)
-- `flags:integer`: `MSG_*` flags. (default: `0`)
+- `count:integer`: maximum number of bytes to receive. it must be greater than `0`. (default: contiguous space of the buffer)
+- `flags:integer`: `MSG_*` flags. the `MSG_TRUNC` is not supported, because the result would differ from the number of bytes added to the buffer. (default: `0`)
 
-**NOTE:** as with `recv(2)`, a datagram that does not fit in the contiguous space is truncated. message boundaries are not recorded in the buffer.
+**NOTE:** as with `recv(2)`, a datagram that does not fit in the `count` or in the contiguous space is truncated, and message boundaries are not recorded in the buffer. to detect the truncation, make both of them at least 1 byte larger than the maximum size of the datagram. if the result exceeds the maximum size, the datagram may have been truncated.
+
+**NOTE:** the operation may complete with less than the `count` even if the `MSG_WAITALL` flag is set, for example when it is canceled or on older kernels such as Linux 5.11.
 
 
 ## ok, err = uio:prep_send( fd, buf [, count [, flags]] )
