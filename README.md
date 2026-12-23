@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()` and `uio:prep_read()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()`, `uio:prep_read()` and `uio:prep_write()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -271,10 +271,14 @@ write data in the buffer to the file descriptor. the written data is removed fro
 
 - `fd:integer`: file descriptor.
 - `buf:uring.buffer`: buffer to write from.
-- `count:integer`: maximum number of bytes to write. (default: contiguous data of the buffer)
+- `count:integer`: maximum number of bytes to write. it must be greater than `0`. (default: contiguous data of the buffer)
 - `offset:integer`: same as `uio:prep_read()`.
 
-**NOTE:** use the `uio:prep_send()` for sockets. this method raises `SIGPIPE` if the peer has closed the connection.
+**NOTE:** a file opened with `O_DIRECT` is not supported, because the memory of the buffer is not aligned.
+
+**NOTE:** use the `uio:prep_send()` for sockets. this method raises `SIGPIPE` if the peer has closed the connection. it is also raised if the read end of a pipe has been closed.
+
+**NOTE:** on Linux 5.14 or earlier, if the file descriptor is in non-blocking mode, the operation fails with the `EAGAIN` error when there is no space to write to. use a file descriptor in blocking mode. the operation waits for space without blocking the calling thread in either mode.
 
 
 ## ok, err = uio:prep_recv( fd, buf [, count [, flags]] )
@@ -386,11 +390,13 @@ request cancellation of the pending operation. as with the `prep_*` methods, the
 
 ## ok, err = uio:discard()
 
-abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. data that has been read is not added to the buffer. the `prep_close` is not canceled so that the file descriptor does not leak.
+abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. data that has been read is not added to the buffer, and data that has been written is not removed from it. the `prep_close` is not canceled so that the file descriptor does not leak.
 
 unlike the `uio:cancel()`, the file descriptor used by the operation can be closed immediately after this method returns `true`. an operation that has not been submitted yet is never executed.
 
 **NOTE:** the kernel keeps the file open until the operation is finished, even if the file descriptor has been closed. for example, a listening socket continues to accept connections until the request is submitted by the `ur:wait()`.
+
+**NOTE:** some of the data may have been written by the discarded operation, and there is no way to know how much. call the `uio:cancel()` instead to continue writing the rest of the data.
 
 **NOTE:** the instance cannot be used again if an operation was pending. the side of the buffer in use stays in use until the kernel has finished.
 

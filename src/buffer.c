@@ -37,15 +37,15 @@ static int push_error(lua_State *L, int err, const char *op)
 }
 
 /**
- * @brief Release the reference to the string of the iov[idx].
+ * @brief Release the reference to the string of the iov[nth].
  *
- * The buffer must be at the index 1. This never throws an error.
+ * The buffer must be at the index idx. This never throws an error.
  */
-static void release_string(lua_State *L, int idx)
+static void release_string(lua_State *L, int idx, int nth)
 {
-    uring_getenv(L, 1);
+    uring_getenv(L, idx);
     lua_pushnil(L);
-    lua_rawseti(L, -2, idx + 1);
+    lua_rawseti(L, -2, nth + 1);
     lua_pop(L, 1);
 }
 
@@ -57,7 +57,8 @@ static void rewind_ring(uring_buf_t *buf)
     zring_t *rb = &buf->u.ring.rb;
 
     // while an operation is adding data, the kernel writes to the memory at the
-    // current position
+    // current position. the data being taken by an operation is not removed
+    // until it finishes, so the buffer is not empty in that case.
     if (!rb->count && !buf->adding) {
         zring_init(rb, rb->mem, rb->cap);
     }
@@ -86,15 +87,29 @@ static size_t get_length(const uring_buf_t *buf)
     return buf->readonly ? buf->u.strs.len : buf->u.ring.rb.count;
 }
 
-/**
- * @brief Remove the data from the beginning. This never throws an error.
- *
- * The buffer must be at the index 1, and the n must not exceed the size of the
- * data.
- */
-static void remove_data(lua_State *L, uring_buf_t *buf, size_t n)
+int uring_buf_get_data(uring_buf_t *buf, struct iovec *data)
 {
-    zring_t *rb = &buf->u.ring.rb;
+    if (buf->taking) {
+        return EINPROGRESS;
+    } else if (!get_length(buf)) {
+        return ENODATA;
+    } else if (buf->readonly) {
+        *data = buf->u.strs.iov[buf->u.strs.cur];
+    } else {
+        data->iov_base = zring_data(&buf->u.ring.rb, &data->iov_len);
+    }
+    return 0;
+}
+
+void uring_buf_end_take(uring_buf_t *buf)
+{
+    buf->taking = 0;
+}
+
+void uring_buf_remove(lua_State *L, int idx, size_t n)
+{
+    uring_buf_t *buf = lua_touserdata(L, idx);
+    zring_t *rb      = &buf->u.ring.rb;
 
     if (buf->readonly) {
         buf->u.strs.len -= n;
@@ -108,7 +123,7 @@ static void remove_data(lua_State *L, uring_buf_t *buf, size_t n)
             }
             // release the string as soon as it is no longer needed
             n -= iov->iov_len;
-            release_string(L, buf->u.strs.cur++);
+            release_string(L, idx, buf->u.strs.cur++);
         }
         return;
     }
@@ -170,13 +185,15 @@ static int read_lua(lua_State *L)
             n = (size_t)max;
         }
     }
-    if (!len) {
+    if (buf->taking) {
+        return push_error(L, EINPROGRESS, "read");
+    } else if (!len) {
         lua_pushnil(L);
         return 1;
     }
     // this may throw an error, so remove the data after it
     push_data(L, buf, n);
-    remove_data(L, buf, n);
+    uring_buf_remove(L, 1, n);
     return 1;
 }
 
@@ -226,12 +243,12 @@ static int clear_lua(lua_State *L)
 {
     uring_buf_t *buf = luaL_checkudata(L, 1, URING_BUF_MT);
 
-    if (buf->adding) {
+    if (buf->adding || buf->taking) {
         lua_pushboolean(L, 0);
         lua_errno_new(L, EINPROGRESS, "clear");
         return 2;
     }
-    remove_data(L, buf, get_length(buf));
+    uring_buf_remove(L, 1, get_length(buf));
     lua_pushboolean(L, 1);
     return 1;
 }
