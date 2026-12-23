@@ -5,7 +5,7 @@
 
 io_uring bindings for lua. it requires Linux 5.11 or later, and calls the io_uring system calls directly without liburing.
 
-**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()` are not implemented yet, and their descriptions are a draft specification.**
+**STATUS: under development. the `prep_*` methods other than the `uio:prep_accept()` and `uio:prep_read()` are not implemented yet, and their descriptions are a draft specification.**
 
 this module exposes the completion mechanism of io_uring: you submit an operation, the kernel executes it, and you receive its result. it is not a replacement for readiness notification modules such as [lua-epoll](https://github.com/mah0x211/lua-epoll).
 
@@ -226,7 +226,7 @@ the instance, its buffer and other arguments are kept referenced until the opera
 - `ok:boolean`: `true` if the operation was accepted.
 - `err:any`: error object. the operation is not submitted if any of the following errors is returned.
     - `EBUSY`: too many completed operations have not been consumed. call this method again after consuming them. this may occur on older kernels such as Linux 5.11.
-    - `EINVAL`: the `uio` has been discarded by the `uio:discard()`.
+    - `EINVAL`: the `uio` has been discarded by the `uio:discard()`, or the `count` is less than `1`.
     - `EINPROGRESS`: the `uio`, or the side of the buffer to be used, is in use by another operation.
     - `ENOBUFS`: there is no space in the buffer to read into.
     - `ENODATA`: there is no data in the buffer to write.
@@ -241,10 +241,12 @@ read data from the file descriptor into the buffer.
 
 - `fd:integer`: file descriptor.
 - `buf:uring.buffer`: buffer to read into.
-- `count:integer`: maximum number of bytes to read. (default: contiguous space of the buffer)
+- `count:integer`: maximum number of bytes to read. it must be greater than `0`. (default: contiguous space of the buffer)
 - `offset:integer`: offset in bytes from the beginning of the file. if `-1`, the file position is used and updated. (default: `-1`)
 
-**NOTE:** the file position may not be updated for a file opened with `O_DIRECT`. specify the `offset` explicitly in that case.
+**NOTE:** a file opened with `O_DIRECT` is not supported, because the memory of the buffer is not aligned.
+
+**NOTE:** on Linux 5.14 or earlier, if the file descriptor is in non-blocking mode, the operation fails with the `EAGAIN` error when there is no data to read. use a file descriptor in blocking mode. the operation waits for data without blocking the calling thread in either mode.
 
 
 ## ok, err = uio:prep_write( fd, buf [, count [, offset]] )
@@ -370,7 +372,7 @@ request cancellation of the pending operation. as with the `prep_*` methods, the
 
 ## ok, err = uio:discard()
 
-abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. the `prep_close` is not canceled so that the file descriptor does not leak.
+abandon the pending operation when nobody will receive the result. it requests cancellation as with the `uio:cancel()`, and the `ur:consume()` never returns the operation. if a new file descriptor has already been created by the `prep_accept` or `prep_openat`, it is closed. data that has been read is not added to the buffer. the `prep_close` is not canceled so that the file descriptor does not leak.
 
 unlike the `uio:cancel()`, the file descriptor used by the operation can be closed immediately after this method returns `true`. an operation that has not been submitted yet is never executed.
 

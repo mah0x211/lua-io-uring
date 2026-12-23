@@ -49,6 +49,38 @@ static void release_string(lua_State *L, int idx)
     lua_pop(L, 1);
 }
 
+/**
+ * @brief Make the whole capacity contiguous if the buffer is empty.
+ */
+static void rewind_ring(uring_buf_t *buf)
+{
+    zring_t *rb = &buf->u.ring.rb;
+
+    // while an operation is adding data, the kernel writes to the memory at the
+    // current position
+    if (!rb->count && !buf->adding) {
+        zring_init(rb, rb->mem, rb->cap);
+    }
+}
+
+int uring_buf_get_space(uring_buf_t *buf, struct iovec *space)
+{
+    if (buf->readonly) {
+        return EPERM;
+    } else if (buf->adding) {
+        return EINPROGRESS;
+    }
+    space->iov_base = zring_space(&buf->u.ring.rb, &space->iov_len);
+    return space->iov_base ? 0 : ENOBUFS;
+}
+
+void uring_buf_end_add(uring_buf_t *buf, size_t n)
+{
+    zring_commit(&buf->u.ring.rb, n);
+    buf->adding = 0;
+    rewind_ring(buf);
+}
+
 static size_t get_length(const uring_buf_t *buf)
 {
     return buf->readonly ? buf->u.strs.len : buf->u.ring.rb.count;
@@ -90,10 +122,7 @@ static void remove_data(lua_State *L, uring_buf_t *buf, size_t n)
         zring_consume(rb, len);
         n -= len;
     }
-    if (!rb->count) {
-        // make the whole capacity contiguous
-        zring_init(rb, rb->mem, rb->cap);
-    }
+    rewind_ring(buf);
 }
 
 /**
@@ -160,6 +189,8 @@ static int write_lua(lua_State *L)
 
     if (buf->readonly) {
         return push_error(L, EPERM, "write");
+    } else if (buf->adding) {
+        return push_error(L, EINPROGRESS, "write");
     }
     // the space consists of up to two regions
     while (written < len) {
@@ -194,6 +225,12 @@ static int space_lua(lua_State *L)
 static int clear_lua(lua_State *L)
 {
     uring_buf_t *buf = luaL_checkudata(L, 1, URING_BUF_MT);
+
+    if (buf->adding) {
+        lua_pushboolean(L, 0);
+        lua_errno_new(L, EINPROGRESS, "clear");
+        return 2;
+    }
     remove_data(L, buf, get_length(buf));
     lua_pushboolean(L, 1);
     return 1;
