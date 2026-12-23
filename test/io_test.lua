@@ -10,8 +10,10 @@ local errno = require('errno')
 local close = require('testcase.close')
 local exit = require('testcase.exit').exit
 local fork = require('testcase.fork')
+local readdir = require('testcase.readdir')
 local rlimit = require('testcase.rlimit')
 local socketpair = require('testcase.socketpair')
+local getstat = require('testcase.stat')
 local nanotime = require('testcase.timer').nanotime
 local testsock = require('testsock')
 
@@ -1358,6 +1360,297 @@ function testcase.prep_write_with_renew()
     assert.equal(read_after(peer, nfill, 3), 'foo')
     assert.equal(consume(ur, uio), 3)
     assert.equal(#buf, 0)
+end
+
+-- open the file, and return the result of the operation
+local function openat(ur, ...)
+    local uio = ur:new_io()
+    assert.is_true(uio:prep_openat(...))
+    local fd, err = consume(ur, uio)
+    if fd then
+        add_fd(fd)
+    end
+    return fd, err
+end
+
+local function read_file(path)
+    local f = assert(io.open(path))
+    local str = f:read('*a')
+    f:close()
+    return str
+end
+
+local function count_fds(path)
+    local n = 0
+    readdir('/proc/self/fd', function(name)
+        local st = getstat('/proc/self/fd/' .. name)
+        local file = getstat(path)
+        if st and st.ino == file.ino and st.dev == file.dev then
+            n = n + 1
+        end
+    end)
+    return n
+end
+
+function testcase.prep_openat()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+    local uio = ur:new_io('hello')
+
+    -- write the string at the current position, and then read the rest
+    local function access(fd, str)
+        local wio = ur:new_io()
+        local wbuf = assert(uring.new_buf(str))
+        assert(wio:prep_write(fd, wbuf))
+        local nw, werr = consume(ur, wio)
+        local rbuf = assert(uring.new_buf(16))
+        assert(wio:prep_read(fd, rbuf, nil, 0))
+        local nr, rerr = consume(ur, wio)
+        return nw or werr.type, nr and (rbuf:read() or '') or rerr.type
+    end
+
+    for _, v in ipairs({
+        -- mode, result of writing 'AB', result of reading, content
+        {nil, errno.EBADF, 'foobar', 'foobar'},
+        {'r', errno.EBADF, 'foobar', 'foobar'},
+        {'rbe', errno.EBADF, 'foobar', 'foobar'},
+        {'r+', 2, 'ABobar', 'ABobar'},
+        {'w', 2, errno.EBADF, 'AB'},
+        {'wb+', 2, 'AB', 'AB'},
+        {'a', 2, errno.EBADF, 'foobarAB'},
+        {'a+b', 2, 'foobarAB', 'foobarAB'},
+    }) do
+        local f = assert(io.open(path, 'w'))
+        assert(f:write('foobar'))
+        f:close()
+
+        assert.is_true(uio:prep_openat(path, v[1]))
+        assert.is_true(uio:is_pending())
+        assert.equal(#ur, 1)
+        assert.equal(ur:wait(1), 1)
+        local op, udata, fd, err = ur:consume()
+        add_fd(assert(fd, err))
+        assert.rawequal(op, uio)
+        assert.equal(udata, 'hello')
+        assert.is_nil(err)
+        assert.is_false(uio:is_pending())
+
+        -- test that close-on-exec is set
+        local cloexec, nonblock = testsock.getflags(fd)
+        assert.is_true(cloexec)
+        assert.is_false(nonblock)
+
+        -- test that the file is opened in the mode
+        local nw, str = access(fd, 'AB')
+        assert.equal(nw, v[2])
+        assert.equal(str, v[3])
+        assert.equal(read_file(path), v[4])
+    end
+    assert(os.remove(path))
+end
+
+function testcase.prep_openat_creates_file()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+    local mask = testsock.umask(18)
+
+    -- test that a new file is created with the permissions
+    for _, v in ipairs({
+        {mode = 'w', perm = '0644'},
+        {mode = 'a', arg = 384, perm = '0600'},
+        {mode = 'wx', arg = 511, perm = '0755'},
+        {mode = 'ax+', arg = 0, perm = '0'},
+    }) do
+        assert(os.remove(path))
+        local fd, err = openat(ur, path, v.mode, v.arg)
+        assert(fd, err)
+        assert.equal(getstat(path).perm, v.perm)
+    end
+    testsock.umask(mask)
+
+    -- test that return an error if the file already exists
+    local fd, err = openat(ur, path, 'wx')
+    assert.is_nil(fd)
+    assert.equal(err.type, errno.EEXIST)
+
+    -- test that return an error if the file does not exist
+    assert(os.remove(path))
+    fd, err = openat(ur, path)
+    assert.is_nil(fd)
+    assert.equal(err.type, errno.ENOENT)
+    assert.equal(err.op, 'openat')
+end
+
+function testcase.prep_openat_with_dirfd()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+    local dir, name = path:match('^(.*)/([^/]+)$')
+    local dirfd = assert(openat(ur, dir))
+
+    -- test that a relative path is based on the directory
+    local fd, err = openat(ur, name, 'r', nil, dirfd)
+    assert(fd, err)
+    fd, err = openat(ur, name)
+    assert.is_nil(fd)
+    assert.equal(err.type, errno.ENOENT)
+
+    -- test that an absolute path does not use the directory
+    fd, err = openat(ur, path, 'r', nil, -1)
+    assert(fd, err)
+    fd, err = openat(ur, name, 'r', nil, -1)
+    assert.is_nil(fd)
+    assert.equal(err.type, errno.EBADF)
+    assert(os.remove(path))
+end
+
+function testcase.prep_openat_references_path()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+    local uio = ur:new_io()
+
+    -- test that the path is kept until it is submitted
+    assert(uio:prep_openat(path .. ''))
+    path = path:reverse()
+    for i = 1, 1000 do
+        assert(uring.new_buf('/path/to/file' .. i))
+    end
+    collectgarbage('collect')
+    collectgarbage('collect')
+    local fd, err = consume(ur, uio)
+    add_fd(assert(fd, err))
+    assert(os.remove(path:reverse()))
+end
+
+function testcase.prep_openat_with_error()
+    local ur = assert(uring.new())
+    local uio = ur:new_io()
+
+    -- test that return an error without submitting the operation
+    for _, v in ipairs({
+        {'/etc/passwd\0'},
+        {'/etc/passwd', ''},
+        {'/etc/passwd', 'x'},
+        {'/etc/passwd', '+r'},
+        {'/etc/passwd', 'rw'},
+        {'/etc/passwd', 'rx'},
+        {'/etc/passwd', 'r\0'},
+        {'/etc/passwd', 'r', -1},
+        {'/etc/passwd', 'r', 4096},
+    }) do
+        local ok, err = uio:prep_openat(v[1], v[2], v[3])
+        assert.is_false(ok)
+        assert.equal(err.type, errno.EINVAL)
+        assert.equal(err.op, 'openat')
+        assert.is_false(uio:is_pending())
+        assert.equal(#ur, 0)
+    end
+
+    -- test that the other operations are completed even if the kernel fails to
+    -- submit an operation
+    local uios = {}
+    for i, path in ipairs({
+        string.rep('x', 5000),
+        '/',
+        '',
+        '/',
+    }) do
+        uios[i] = ur:new_io(i)
+        assert(uios[i]:prep_openat(path))
+    end
+    local res = {}
+    while #ur > 0 do
+        assert.greater(assert(ur:wait(1)), 0)
+        local _, i, fd, err = ur:consume()
+        res[i] = err and err.type or add_fd(fd) > 0
+    end
+    assert.equal(res, {
+        errno.ENAMETOOLONG,
+        true,
+        errno.ENOENT,
+        true,
+    })
+
+    -- test that return an error if the uring.io is not usable
+    assert(uio:prep_openat('/'))
+    local ok, err = uio:prep_openat('/')
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINPROGRESS)
+    assert(uio:discard())
+    ok, err = uio:prep_openat('/')
+    assert.is_false(ok)
+    assert.equal(err.type, errno.EINVAL)
+
+    -- test that throws an error if the arguments are invalid
+    err = assert.throws(uio.prep_openat, uio)
+    assert.match(err, 'string expected')
+    err = assert.throws(uio.prep_openat, uio, '/', 'r', 'foo')
+    assert.match(err, 'number expected')
+end
+
+function testcase.prep_openat_with_cancel_and_discard()
+    local ur = assert(uring.new())
+    local path = os.tmpname()
+
+    -- test that the new file descriptor is closed if the operation is discarded
+    -- or the ring is closed
+    for _, mode in ipairs({
+        'r',
+        'w',
+    }) do
+        local uio = ur:new_io()
+        assert(uio:prep_openat(path, mode))
+        assert.equal(ur:wait(1), 1)
+        assert.equal(count_fds(path), 1)
+        assert(uio:discard())
+        assert.equal(ur:wait(0), 0)
+        assert.equal(count_fds(path), 0)
+    end
+    local uio = ur:new_io()
+    assert(uio:prep_openat(path))
+    assert.equal(ur:wait(1), 1)
+    assert.equal(count_fds(path), 1)
+    assert.is_true(ur:close())
+    assert.equal(count_fds(path), 0)
+
+    -- test that an operation that has not been submitted is not executed
+    ur = assert(uring.new())
+    assert(os.remove(path))
+    uio = ur:new_io()
+    assert(uio:prep_openat(path, 'w'))
+    assert(uio:discard())
+    assert.equal(ur:wait(0), 0)
+    assert.is_nil(getstat(path))
+
+    -- test that return the EINTR error if the operation is canceled while a
+    -- kernel thread is waiting for the other end of the pipe
+    testsock.mkfifo(path)
+    uio = ur:new_io()
+    assert(uio:prep_openat(path, 'w'))
+    assert.equal(ur:wait(0.05), 0)
+    assert(uio:cancel())
+    local fd, err = consume(ur, uio)
+    assert.is_nil(fd)
+    assert.equal(err.type, errno.EINTR)
+    assert.equal(err.op, 'openat')
+
+    -- test that the operation is given up in a child process, and continues in
+    -- the parent process
+    assert(uio:prep_openat(path, 'w'))
+    assert.equal(ur:wait(0.05), 0)
+    run_in_child(function()
+        assert.is_true(ur:renew())
+        local _, operr = consume(ur, uio)
+        assert.equal(operr.type, errno.ECANCELED)
+    end)
+    assert(openat(assert(uring.new()), path, 'r'))
+    fd, err = consume(ur, uio)
+    add_fd(assert(fd, err))
+
+    -- test that the ring can be closed while a kernel thread is waiting
+    assert(uio:prep_openat(path, 'w'))
+    assert(ur:wait(0))
+    assert.is_true(ur:close())
+    assert(os.remove(path))
 end
 
 function testcase.prep_send()
