@@ -140,7 +140,7 @@ return the string representation of the io_uring instance.
 
 ### __gc
 
-discard all operations as with the `uio:discard()`, wait until the kernel has finished them, and close the ring. in a child process created by forking the process, it only closes the ring, because the operations belong to the parent process.
+do the same as the `ur:close()`. if that fails, the ring is closed anyway, and the buffers used by the operations are never released, because the kernel may still write to them.
 
 
 ## fd = ur:fd()
@@ -213,6 +213,20 @@ if this method fails, the instance has no ring until this method succeeds. in th
 
 - `ok:boolean`: `true` on success.
 - `err:any`: error object.
+
+
+## ok, err = ur:close()
+
+discard all operations as with the `uio:discard()`, wait until the kernel has finished them, and close the ring. completed operations that have not been returned by the `ur:consume()` are discarded as well. to receive the results, call the `uio:cancel()` and consume all operations before calling this method.
+
+the buffers can be used again after this method returns `true`. the `ur:wait()`, `ur:renew()` and `prep_*` methods return the `EBADF` error, the `ur:consume()` returns `nil`, and the `ur:fd()` returns `-1`. it does nothing if the ring is already closed.
+
+in a child process created by forking the process, it only closes the ring, because the operations belong to the parent process.
+
+**Returns**
+
+- `ok:boolean`: `true` on success.
+- `err:any`: error object. the ring is not closed, because the kernel may still be using the buffers. call this method again to retry. `EAGAIN` means that the kernel has been unable to cancel the operations for about a second due to lack of memory.
 
 
 ## `uring.io` instance

@@ -69,9 +69,7 @@ static int wait_result(lua_State *L, uring_t *ur, double sec)
 
         if (rc == -1) {
             // EBADR means that the kernel has lost some completions
-            if (err == EBADR) {
-                ur->lost = 1;
-            } else if (n || err == ETIME || err == EINTR) {
+            if (err == ETIME || err == EINTR || (n && err != EBADR)) {
                 return (int)n;
             }
             errno = err;
@@ -123,7 +121,6 @@ static int renew_lua(lua_State *L)
         if (ur->ring.fd != -1) {
             ring_close(&ur->ring);
             ur->nhidden = 0;
-            ur->lost    = 0;
             uring_orphan_all(L, ur);
         }
         op = ring_open(&ring, ur->ring.sq_entries);
@@ -136,6 +133,43 @@ static int renew_lua(lua_State *L)
 
     ur->ring = ring;
     ur->pid  = pid;
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+/**
+ * @brief Discard all operations and close the ring.
+ *
+ * The uring must be at the index 1.
+ *
+ * @return 0 on success. If the kernel may still use the buffers, an error
+ *         number, and the ring is not closed.
+ */
+static int shutdown_ring(lua_State *L, uring_t *ur)
+{
+    // if the process has been forked, the operations belong to the parent
+    if (ur->ring.fd != -1 && ur->pid == getpid()) {
+        int err = uring_discard_all(L, ur);
+        if (err) {
+            return err;
+        }
+    }
+    ring_close(&ur->ring);
+    ur->pid = 0;
+    return 0;
+}
+
+static int close_lua(lua_State *L)
+{
+    uring_t *ur = luaL_checkudata(L, 1, URING_MT);
+    int err     = shutdown_ring(L, ur);
+
+    if (err) {
+        lua_pushboolean(L, 0);
+        lua_errno_new(L, err, "close");
+        return 2;
+    }
+    uring_release_all(L, ur);
     lua_pushboolean(L, 1);
     return 1;
 }
@@ -164,12 +198,14 @@ static int gc_lua(lua_State *L)
 {
     uring_t *ur = lua_touserdata(L, 1);
 
-    // if the process has been forked, the operations belong to the parent
-    if (ur->ring.fd != -1 && ur->pid == getpid()) {
-        uring_discard_all(L, ur);
+    if (shutdown_ring(L, ur)) {
+        // the kernel may still write to the buffers, so never release them
+        lua_pushlightuserdata(L, ur);
+        uring_getenv(L, 1);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        ring_close(&ur->ring);
+        ur->pid = 0;
     }
-    ring_close(&ur->ring);
-    ur->pid = 0;
     return 0;
 }
 
@@ -223,6 +259,7 @@ LUALIB_API int luaopen_io_uring(lua_State *L)
         {NULL,         NULL        }
     };
     struct luaL_Reg method[] = {
+        {"close",   close_lua           },
         {"consume", uring_io_consume_lua},
         {"fd",      fd_lua              },
         {"new_io",  uring_io_new_lua    },
