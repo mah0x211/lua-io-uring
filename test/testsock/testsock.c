@@ -155,6 +155,32 @@ static int alarm_lua(lua_State *L)
     return 0;
 }
 
+// fd1, fd2 = dgram(): create a connected pair of datagram sockets
+static int dgram_lua(lua_State *L)
+{
+    int fds[2] = {0};
+
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, fds) == -1) {
+        return fail(L, -1, "socketpair");
+    }
+    lua_pushinteger(L, fds[0]);
+    lua_pushinteger(L, fds[1]);
+    return 2;
+}
+
+// send( fd, str ): send the string, which can be empty, at once
+static int send_lua(lua_State *L)
+{
+    int fd          = (int)luaL_checkinteger(L, 1);
+    size_t len      = 0;
+    const char *str = luaL_checklstring(L, 2, &len);
+
+    if (send(fd, str, len, MSG_NOSIGNAL) != (ssize_t)len) {
+        return fail(L, -1, "send");
+    }
+    return 0;
+}
+
 // inject_error( name, errno ): make a function of io_uring always fail in this
 // process. it cannot be undone.
 //  - submit: submission of operations
@@ -198,11 +224,13 @@ LUALIB_API int luaopen_testsock(lua_State *L)
     struct luaL_Reg func[] = {
         {"alarm",        alarm_lua       },
         {"connect",      connect_lua     },
+        {"dgram",        dgram_lua       },
         {"fileno",       fileno_lua      },
         {"getflags",     getflags_lua    },
         {"inject_error", inject_error_lua},
         {"is_closed",    is_closed_lua   },
         {"listen",       listen_lua      },
+        {"send",         send_lua        },
         {NULL,           NULL            }
     };
 
@@ -211,5 +239,13 @@ LUALIB_API int luaopen_testsock(lua_State *L)
         lua_pushcfunction(L, ptr->func);
         lua_setfield(L, -2, ptr->name);
     }
+    lua_pushinteger(L, MSG_DONTWAIT);
+    lua_setfield(L, -2, "MSG_DONTWAIT");
+    lua_pushinteger(L, MSG_PEEK);
+    lua_setfield(L, -2, "MSG_PEEK");
+    lua_pushinteger(L, MSG_TRUNC);
+    lua_setfield(L, -2, "MSG_TRUNC");
+    lua_pushinteger(L, MSG_WAITALL);
+    lua_setfield(L, -2, "MSG_WAITALL");
     return 1;
 }
