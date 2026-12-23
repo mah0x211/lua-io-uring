@@ -203,6 +203,8 @@ typedef struct {
     int readonly;
     // non-zero while an operation is adding data to it
     int adding;
+    // non-zero while an operation is taking data from it
+    int taking;
     union {
         // if the readonly is 0
         struct {
@@ -254,6 +256,9 @@ struct uring_io_st {
     int discarded;
     // buffer in use by the operation, or NULL
     uring_buf_t *buf;
+    // non-zero if the operation takes data from the buffer, otherwise it adds
+    // data
+    int taking;
     // non-zero if the table of this refers to the buffer. it is released later
     // than the buf if the operation is discarded before it is submitted.
     int has_buf;
@@ -345,5 +350,27 @@ int uring_buf_get_space(uring_buf_t *buf, struct iovec *space);
  * @param[in] n Number of bytes added to the space.
  */
 void uring_buf_end_add(uring_buf_t *buf, size_t n);
+
+/**
+ * @brief Get the contiguous data at the beginning of the buffer.
+ *
+ * @return 0 on success, otherwise an error number.
+ */
+int uring_buf_get_data(uring_buf_t *buf, struct iovec *data);
+
+/**
+ * @brief Finish the operation that was taking data from the buffer.
+ *
+ * The data is not removed. Use uring_buf_remove() for that.
+ */
+void uring_buf_end_take(uring_buf_t *buf);
+
+/**
+ * @brief Remove the data from the beginning. This never throws an error.
+ *
+ * @param[in] idx Index of the buffer. It must not be a relative one.
+ * @param[in] n   Number of bytes. It must not exceed the size of the data.
+ */
+void uring_buf_remove(lua_State *L, int idx, size_t n);
 
 #endif
