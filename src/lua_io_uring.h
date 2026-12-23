@@ -27,10 +27,13 @@
 #include "zring.h"
 // system
 #include <linux/io_uring.h>
+#include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 // lualib
 #include <lauxlib.h>
 
@@ -256,12 +259,12 @@ struct uring_io_st {
     int discarded;
     // buffer in use by the operation, or NULL
     uring_buf_t *buf;
-    // non-zero if the operation takes data from the buffer, otherwise it adds
-    // data
-    int taking;
-    // non-zero if the table of this refers to the buffer. it is released later
-    // than the buf if the operation is discarded before it is submitted.
-    int has_buf;
+    // code of the last operation
+    uint8_t opcode;
+    // non-zero if the table of this refers to the memory used by the operation,
+    // such as the buffer. it is released later than the buf if the operation is
+    // discarded before it is submitted.
+    int has_mem;
     // name of the last operation, used for error objects
     const char *op;
 };
@@ -326,6 +329,25 @@ void uring_release_all(lua_State *L, uring_t *ur);
  * ur:consume() returns them as canceled. The uring must be at the index 1.
  */
 void uring_orphan_all(lua_State *L, uring_t *ur);
+
+typedef struct {
+    socklen_t len;
+    union {
+        struct sockaddr_in sin;
+        struct sockaddr_in6 sin6;
+        struct sockaddr_un sun;
+    } u;
+} uring_addr_t;
+
+/**
+ * @brief Convert the string to the address of the family. It does not resolve
+ *        names.
+ *
+ * @param[in] port Port number, or -1 if it is not specified.
+ * @return 0 on success, otherwise an error number.
+ */
+int uring_addr_parse(uring_addr_t *addr, int family, const char *str,
+                     size_t len, int port);
 
 /**
  * @brief Create the metatable of the uring.buffer.

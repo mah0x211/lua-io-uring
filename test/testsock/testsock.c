@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -40,6 +41,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <unistd.h>
 // lualib
 #include <lauxlib.h>
@@ -54,11 +56,12 @@ static int fail(lua_State *L, int fd, const char *op)
     return luaL_error(L, "%s: %s", op, strerror(err));
 }
 
-// fd, port = listen( [nonblock] )
+// fd, port = listen( [nonblock [, backlog]] )
 static int listen_lua(lua_State *L)
 {
-    int flg = lua_toboolean(L, 1) ? SOCK_NONBLOCK : 0;
-    int fd  = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | flg, 0);
+    int flg     = lua_toboolean(L, 1) ? SOCK_NONBLOCK : 0;
+    int backlog = (int)luaL_optinteger(L, 2, SOMAXCONN);
+    int fd      = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | flg, 0);
     struct sockaddr_in addr = {
         .sin_family      = AF_INET,
         .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
@@ -66,13 +69,67 @@ static int listen_lua(lua_State *L)
     socklen_t len = sizeof(addr);
 
     if (fd == -1 || bind(fd, (struct sockaddr *)&addr, len) == -1 ||
-        listen(fd, SOMAXCONN) == -1 ||
+        listen(fd, backlog) == -1 ||
         getsockname(fd, (struct sockaddr *)&addr, &len) == -1) {
         return fail(L, fd, "listen");
     }
     lua_pushinteger(L, fd);
     lua_pushinteger(L, ntohs(addr.sin_port));
     return 2;
+}
+
+// fd = listen_unix( name, backlog ): the name is a pathname, or an abstract
+// name starting with a NUL byte
+static int listen_unix_lua(lua_State *L)
+{
+    size_t len              = 0;
+    const char *name        = luaL_checklstring(L, 1, &len);
+    int backlog             = (int)luaL_checkinteger(L, 2);
+    int fd                  = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+
+    luaL_argcheck(L, len <= sizeof(addr.sun_path), 1, "too long");
+    memcpy(addr.sun_path, name, len);
+    if (fd == -1 ||
+        bind(fd, (struct sockaddr *)&addr,
+             (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len)) == -1 ||
+        listen(fd, backlog) == -1) {
+        return fail(L, fd, "listen_unix");
+    }
+    lua_pushinteger(L, fd);
+    return 1;
+}
+
+// fd = socket( family [, nonblock] ): create a stream socket
+static int socket_lua(lua_State *L)
+{
+    static const char *const names[] = {"inet", "inet6", "unix", "netlink",
+                                        NULL};
+    static const int families[]      = {AF_INET, AF_INET6, AF_UNIX, AF_NETLINK};
+    int family = families[luaL_checkoption(L, 1, NULL, names)];
+    int flg    = lua_toboolean(L, 2) ? SOCK_NONBLOCK : 0;
+    int type   = (family == AF_NETLINK) ? SOCK_RAW : SOCK_STREAM;
+    int fd     = socket(family, type | SOCK_CLOEXEC | flg, 0);
+
+    if (fd == -1) {
+        return fail(L, -1, "socket");
+    }
+    lua_pushinteger(L, fd);
+    return 1;
+}
+
+// name = bound_device( fd ): name of the interface that the socket is bound to
+static int bound_device_lua(lua_State *L)
+{
+    char name[IFNAMSIZ] = {0};
+    socklen_t len       = sizeof(name);
+
+    if (getsockopt((int)luaL_checkinteger(L, 1), SOL_SOCKET, SO_BINDTODEVICE,
+                   name, &len) == -1) {
+        return fail(L, -1, "bound_device");
+    }
+    lua_pushstring(L, name);
+    return 1;
 }
 
 // fd = connect( port )
@@ -223,6 +280,7 @@ LUALIB_API int luaopen_testsock(lua_State *L)
 {
     struct luaL_Reg func[] = {
         {"alarm",        alarm_lua       },
+        {"bound_device", bound_device_lua},
         {"connect",      connect_lua     },
         {"dgram",        dgram_lua       },
         {"fileno",       fileno_lua      },
@@ -230,7 +288,9 @@ LUALIB_API int luaopen_testsock(lua_State *L)
         {"inject_error", inject_error_lua},
         {"is_closed",    is_closed_lua   },
         {"listen",       listen_lua      },
+        {"listen_unix",  listen_unix_lua },
         {"send",         send_lua        },
+        {"socket",       socket_lua      },
         {NULL,           NULL            }
     };
 
